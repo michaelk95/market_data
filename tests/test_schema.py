@@ -44,8 +44,8 @@ class TestDataSource:
     def test_is_str_subclass(self):
         assert isinstance(DataSource.FRED, str)
 
-    def test_all_three_variants_exist(self):
-        assert len(DataSource) == 3
+        assert DataSource.TIINGO == "tiingo"
+        assert len(DataSource) == 4
 
 
 # ---------------------------------------------------------------------------

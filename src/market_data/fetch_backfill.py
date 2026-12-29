@@ -1,33 +1,21 @@
 """
 fetch_backfill.py
 -----------------
-Backfills historical OHLCV data for S&P 500 tickers that were delisted or
-removed from the index before the regular pipeline began tracking them.
+Fetch prices of former S&P 500 members, against survivorship bias.
 
-Source:  data/constituent_history.parquet   (built by fetch_constituent_history)
-Output:  data/ohlcv/year=YYYY/data.parquet  (the bitemporal ohlcv table)
+``tickers.csv`` lists today's index members, so companies that were dropped,
+bought or went bankrupt are missing from the store. This reads who they are
+from ``data/constituent_history.parquet`` and downloads their prices, from a
+year before they joined the index until they stopped trading or today.
 
-For each delisted ticker (date_removed is not NaT) that has no rows in the
-ohlcv table yet, this module fetches the full span of its S&P 500 membership using
-yfinance and stores it via the same atomic save used by the main pipeline.
+Yahoo is asked first. It keeps companies that still trade and few of the
+others; with ``TIINGO_API_KEY`` set, Tiingo is asked for the rest.
 
-Tickers with multiple membership periods (e.g. AAL: 1996→1997, 2015→2024) are
-fetched as a single request from the earliest start to the latest end; gaps
-where the stock was not traded produce no rows.
+Progress is kept in state.json after every write, so runs can be interrupted:
 
-Active tickers (date_removed is NaT) are intentionally skipped — they are
-managed by the normal daily pipeline.
-
-Progress state
---------------
-Two keys are written to state.json after each run:
-
-  backfill_completed  list[str]        Tickers that produced ≥1 row of data.
-  backfill_failures   dict[str, str]   Tickers that returned no data; value is
-                                       a short reason string.
-
-Runs are safe to interrupt and resume: completed and failed tickers are skipped
-on subsequent calls.
+  backfill_completed  list of symbols with prices
+  backfill_no_data    {symbol: {"reason", "tiingo"}}; symbols that no source has.
+                      Asked again once a Tiingo key is set.
 
 CLI: market-data-backfill-constituents
 """
@@ -39,307 +27,197 @@ import json
 import logging
 import sys
 import time
+from datetime import date, timedelta
 from pathlib import Path
 
 import pandas as pd
 
+from market_data import metrics, tiingo
 from market_data.config import cfg as _cfg
+from market_data.constituents import load_constituents
 from market_data.fetch import BatchWriteError, TickerBatchWriter, fetch_date_range
+from market_data.schema import DataSource
 from market_data.storage import read_table
 
 logger = logging.getLogger(__name__)
 
-STATE_FILE = Path(_cfg.get("paths.state_file", "state.json"))
-# Data root containing the ohlcv/ table.
-DATA_DIR = Path(_cfg.get("paths.data_dir", "data"))
-CONSTITUENT_HISTORY_FILE = _cfg.resolve_path(
-    "paths.constituent_history_file", "data/constituent_history.parquet"
-)
+STATE_FILE = _cfg.resolve_path("paths.state_file", "state.json")
+DATA_DIR = _cfg.resolve_path("paths.data_dir", "data")
 
 DEFAULT_BATCH_SIZE: int = _cfg.get("collection.backfill_batch_size", 50)
-SLEEP_BETWEEN_CALLS: float = _cfg.get("sources.sleep_between_calls.ohlcv", 5)
+SLEEP_BETWEEN_CALLS: float = _cfg.get("sources.sleep_between_calls.ohlcv", 2)
+TIINGO_SLEEP: float = _cfg.get("sources.sleep_between_calls.tiingo", 75)
+
+# Prices before a company joined the index, for features that look back a year.
+_LOOKBACK_DAYS = 420
+# A company that was bought stops trading. Prices long after are someone else's.
+_AFTER_EXIT_DAYS = 45
+# Give up after this many download errors in a row.
+_OUTAGE_STREAK = 10
 
 
-# ---------------------------------------------------------------------------
-# State helpers (mirrors orchestrator pattern)
-# ---------------------------------------------------------------------------
+def pending_jobs(constituents: pd.DataFrame, stored: set[str], skip: set[str]) -> list[dict]:
+    """Return one job per former member whose prices are missing.
 
-def _load_state() -> dict:
-    if STATE_FILE.exists():
-        raw = json.loads(STATE_FILE.read_text())
-    else:
-        raw = {}
-    return {
-        "backfill_completed": raw.get("backfill_completed", []),
-        "backfill_failures": raw.get("backfill_failures", {}),
-        **{k: v for k, v in raw.items()
-           if k not in {"backfill_completed", "backfill_failures"}},
-    }
+    Companies still in the index are left to the nightly update.
 
+    Args:
+        constituents: From ``constituents.load_constituents``.
+        stored: Symbols that have rows in the ohlcv table.
+        skip: Symbols not to ask for again.
 
-def _save_state(state: dict) -> None:
-    STATE_FILE.write_text(json.dumps(state, indent=2, default=str))
-
-
-# ---------------------------------------------------------------------------
-# Pending-ticker logic
-# ---------------------------------------------------------------------------
-
-def pending_tickers(
-    constituent_df: pd.DataFrame,
-    data_dir: Path,
-    completed: set[str],
-    failures: set[str],
-) -> list[dict]:
-    """Return backfill jobs for delisted tickers with no rows in the ohlcv table.
-
-    Each entry is a dict with keys: ticker, start (date), end (date).
-
-    Skips:
-    - Active tickers (date_removed is NaT) — handled by the normal pipeline.
-    - Tickers already in *completed* or *failures*.
-    - Tickers that already have rows in the ohlcv table under the data root
-      *data_dir* (assumed covered).
-
-    For tickers with multiple membership periods, start/end span the full
-    range (earliest date_added → latest date_removed).
+    Returns:
+        Dicts with ``symbol``, ``added``, ``removed`` and ``gone`` (whether the
+        company ceased to exist), latest exits first.
     """
-    delisted = constituent_df[constituent_df["date_removed"].notna()].copy()
-
-    # Collapse multiple periods per ticker into a single date range
-    grouped = (
-        delisted.groupby("ticker")
-        .agg(start=("date_added", "min"), end=("date_removed", "max"))
-        .reset_index()
-    )
-
-    stored = read_table("ohlcv", data_dir, columns=["symbol"])
-    stored_symbols = set(stored["symbol"])
-
     jobs = []
-    for row in grouped.itertuples(index=False):
-        ticker = row.ticker
-        if ticker in completed or ticker in failures:
+    for symbol, spells in constituents.dropna(subset=["symbol"]).groupby("symbol"):
+        if spells["date_removed"].isna().any() or symbol in stored or symbol in skip:
             continue
-        if ticker in stored_symbols:
-            continue
+        last = spells.loc[spells["date_removed"].idxmax()]
         jobs.append({
-            "ticker": ticker,
-            "start": row.start.date() if hasattr(row.start, "date") else row.start,
-            "end": row.end.date() if hasattr(row.end, "date") else row.end,
+            "symbol": str(symbol),
+            "added": spells["date_added"].min().date(),
+            "removed": last["date_removed"].date(),
+            "gone": last["exit_reason"] == "acquired",
         })
+    return sorted(jobs, key=lambda job: job["removed"], reverse=True)
 
-    return jobs
 
+def check_prices(bars: pd.DataFrame, job: dict) -> str | None:
+    """Say why *bars* can't be the prices of this former member; None if they can."""
+    if bars.empty:
+        return "no data"
+    first, last = bars["date"].min(), bars["date"].max()
+    if first > job["removed"] - timedelta(days=30):
+        return f"prices start {first}, after it left the index: another company"
+    if job["gone"] and last > job["removed"] + timedelta(days=_AFTER_EXIT_DAYS):
+        return f"prices run to {last}, after it was bought: another company"
+    if last < job["added"]:
+        return f"prices end {last}, before it joined the index"
+    return None
 
-# ---------------------------------------------------------------------------
-# Main backfill runner
-# ---------------------------------------------------------------------------
 
 def run(
-    constituent_path: Path = CONSTITUENT_HISTORY_FILE,
     data_dir: Path = DATA_DIR,
     batch_size: int = DEFAULT_BATCH_SIZE,
     dry_run: bool = False,
 ) -> dict:
-    """Backfill OHLCV for delisted S&P 500 tickers.
+    """Fetch prices for the next *batch_size* former members (0 = all).
 
-    Parameters
-    ----------
-    constituent_path:
-        Path to constituent_history.parquet.
-    data_dir:
-        Data root containing the bitemporal ``ohlcv/`` table.
-    batch_size:
-        Maximum number of tickers to fetch in a single run (0 = no limit).
-    dry_run:
-        If True, log what would be fetched without making any network calls
-        or writing any files.
+    Returns:
+        ``fetched``, ``failed`` and ``remaining`` counts.
 
-    Returns
-    -------
-    dict with keys ``fetched``, ``skipped``, ``failed``, ``remaining``.
+    Raises:
+        FileNotFoundError: if the constituent history is missing.
+        RuntimeError: if the source seems to be down.
     """
-    if not constituent_path.exists():
-        raise FileNotFoundError(
-            f"Constituent history not found at {constituent_path}. "
-            "Run market-data-fetch-constituent-history first."
-        )
-
-    constituent_df = pd.read_parquet(constituent_path)
-    state = _load_state()
-    completed: set[str] = set(state["backfill_completed"])
-    failures: set[str] = set(state["backfill_failures"].keys())
-
-    jobs = pending_tickers(constituent_df, data_dir, completed, failures)
-
-    total_delisted = constituent_df["date_removed"].notna().sum()
-    skipped_existing = total_delisted - len(jobs) - len(failures)
-
+    key = tiingo.api_key()
+    state = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
+    completed: list[str] = state.setdefault("backfill_completed", [])
+    no_data: dict[str, dict] = state.setdefault("backfill_no_data", {})
+    stored = set(read_table("ohlcv", data_dir, columns=["symbol"])["symbol"])
+    skip = {s for s, entry in no_data.items() if entry["tiingo"] or not key}
+    jobs = pending_jobs(load_constituents(data_dir), stored, skip)
+    batch = jobs[:batch_size] if batch_size else jobs
+    result = {"fetched": 0, "failed": 0, "remaining": len(jobs) - len(batch)}
     logger.info(
-        "Backfill summary: %d delisted tickers total | "
-        "%d already complete or have OHLCV file | %d failed previously | "
-        "%d pending",
-        total_delisted, int(skipped_existing) + len(completed), len(failures), len(jobs),
+        "BACKFILL %d former S&P 500 members without prices, %d this run (Tiingo: %s)%s",
+        len(jobs), len(batch), "on" if key else "no key", "  [dry run]" if dry_run else "",
     )
+    if dry_run:
+        for job in batch:
+            logger.info("  %(symbol)-8s in the index %(added)s to %(removed)s", job)
+        return result
+    if not batch:
+        return result
 
-    if not jobs:
-        logger.info("Nothing to backfill.")
-        return {"fetched": 0, "skipped": int(skipped_existing), "failed": 0, "remaining": 0}
-
-    if batch_size > 0:
-        batch = jobs[:batch_size]
-        remaining = len(jobs) - len(batch)
-    else:
-        batch = jobs
-        remaining = 0
-
-    logger.info(
-        "Processing %d tickers this run%s%s.",
-        len(batch),
-        f" (batch_size={batch_size})" if batch_size > 0 else "",
-        " [DRY RUN]" if dry_run else "",
-    )
-
-    fetched = failed = 0
-    writer = TickerBatchWriter(data_dir)
+    def save() -> None:
+        tmp = STATE_FILE.with_name(STATE_FILE.name + ".tmp")
+        tmp.write_text(json.dumps(state, indent=2, default=str))
+        tmp.replace(STATE_FILE)
 
     def flush() -> None:
-        # A ticker is complete only once the write holding its rows succeeds.
-        nonlocal fetched, failed
-        if not writer.symbols:
-            return
         try:
             counts = writer.flush()
-        except BatchWriteError as exc:
-            reason = str(exc)[:200]
-            logger.warning("    WRITE FAIL %s: %s", ", ".join(exc.symbols), reason)
-            for symbol in exc.symbols:
-                state["backfill_failures"][symbol] = reason
-            failed += len(exc.symbols)
-            _save_state(state)
+        except BatchWriteError as exc:  # not marked done, so the next run asks again
+            logger.exception("BACKFILL write failed for %d symbol(s)", len(exc.symbols))
+            result["failed"] += len(exc.symbols)
             return
-        for symbol, new_rows in counts.items():
-            logger.info("    SAVED %s: %d new rows", symbol, new_rows)
-            state["backfill_completed"].append(symbol)
-        fetched += len(counts)
-        _save_state(state)
+        for symbol, rows in counts.items():
+            completed.append(symbol)
+            no_data.pop(symbol, None)
+            metrics.record_symbol_result(symbol, success=True, rows_written=rows)
+        result["fetched"] += len(counts)
+        save()
 
-    for i, job in enumerate(batch, 1):
-        ticker = job["ticker"]
-        start = job["start"]
-        end = job["end"]
-
-        if dry_run:
+    writer = TickerBatchWriter(data_dir)
+    streak = 0
+    metrics.start_run("backfill")
+    try:
+        for i, job in enumerate(batch, 1):
+            symbol = job["symbol"]
+            start = job["added"] - timedelta(days=_LOOKBACK_DAYS)
+            source = None
+            try:
+                if symbol in no_data:  # Yahoo has been asked before
+                    bars, problem = pd.DataFrame(), no_data[symbol]["reason"]
+                else:
+                    bars = fetch_date_range(symbol, start)
+                    problem = check_prices(bars, job)
+                    time.sleep(SLEEP_BETWEEN_CALLS)
+                if problem and key:
+                    end = job["removed"] + timedelta(days=_AFTER_EXIT_DAYS)
+                    end = min(end, date.today()) if job["gone"] else date.today()
+                    bars = tiingo.fetch_date_range(symbol, start, end, key)
+                    problem = check_prices(bars, job)
+                    source = DataSource.TIINGO.value
+                    time.sleep(TIINGO_SLEEP)
+                if not problem:
+                    writer.add(symbol, bars, source=source)
+                streak = 0
+            except Exception as exc:
+                logger.warning("  %d/%d  %-8s %s", i, len(batch), symbol, exc)
+                result["failed"] += 1
+                metrics.record_symbol_result(symbol, success=False, reason=str(exc))
+                streak += 1
+                if streak >= _OUTAGE_STREAK:
+                    raise RuntimeError(f"{streak} downloads failed in a row") from exc
+                continue
             logger.info(
-                "  [dry-run] %d/%d  %s  %s → %s",
-                i, len(batch), ticker, start, end,
+                "  %d/%d  %-8s %s", i, len(batch), symbol, problem or f"{len(bars)} rows"
             )
-            continue
+            if problem:
+                no_data[symbol] = {"reason": problem, "tiingo": bool(key)}
+                result["failed"] += 1
+                metrics.record_symbol_result(symbol, success=False, reason=problem)
+            if writer.full:
+                flush()
+    finally:
+        flush()
+        save()
+        metrics.finish_run()
+    logger.info(
+        "BACKFILL %(fetched)d fetched, %(failed)d without prices, %(remaining)d left", result
+    )
+    return result
 
-        logger.info(
-            "  %d/%d  %s  %s → %s",
-            i, len(batch), ticker, start, end,
-        )
-
-        try:
-            df = fetch_date_range(ticker, start, end)
-        except Exception as exc:  # noqa: BLE001
-            reason = str(exc)[:200]
-            logger.warning("    FAIL %s: %s", ticker, reason)
-            state["backfill_failures"][ticker] = reason
-            failed += 1
-            _save_state(state)
-            continue
-
-        if df.empty:
-            reason = "no data returned by yfinance"
-            logger.warning("    SKIP %s: %s", ticker, reason)
-            state["backfill_failures"][ticker] = reason
-            failed += 1
-            _save_state(state)
-            continue
-
-        try:
-            writer.add(ticker, df)
-        except Exception as exc:  # noqa: BLE001
-            reason = str(exc)[:200]
-            logger.warning("    FAIL %s: %s", ticker, reason)
-            state["backfill_failures"][ticker] = reason
-            failed += 1
-            _save_state(state)
-            continue
-        logger.info("    OK   %s: %d rows", ticker, len(df))
-        if writer.full:
-            flush()
-
-        if i < len(batch):
-            time.sleep(SLEEP_BETWEEN_CALLS)
-
-    flush()
-
-    if not dry_run:
-        logger.info(
-            "Backfill run complete: %d fetched, %d failed, %d remaining.",
-            fetched, failed, remaining,
-        )
-
-    return {
-        "fetched": fetched,
-        "skipped": int(skipped_existing),
-        "failed": failed,
-        "remaining": remaining,
-    }
-
-
-# ---------------------------------------------------------------------------
-# CLI
-# ---------------------------------------------------------------------------
 
 def main() -> None:
     from market_data.logging_config import setup_logging
     setup_logging()
 
     parser = argparse.ArgumentParser(
-        description=(
-            "Backfill historical OHLCV for delisted S&P 500 constituents. "
-            "Reads data/constituent_history.parquet and writes to the ohlcv table."
-        )
+        description="Fetch prices of former S&P 500 members into the ohlcv table."
     )
     parser.add_argument(
-        "--batch-size",
-        type=int,
-        default=DEFAULT_BATCH_SIZE,
-        help=(
-            f"Max tickers to fetch per run (default: {DEFAULT_BATCH_SIZE}; "
-            "0 = no limit)"
-        ),
+        "--batch-size", type=int, default=DEFAULT_BATCH_SIZE,
+        help=f"Companies per run (default: {DEFAULT_BATCH_SIZE}; 0 = all)",
     )
-    parser.add_argument(
-        "--history-file",
-        default=None,
-        help="Path to constituent_history.parquet (default: data/constituent_history.parquet)",
-    )
-    parser.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Log what would be fetched without making network calls.",
-    )
+    parser.add_argument("--dry-run", action="store_true", help="List them, download nothing.")
     args = parser.parse_args()
-
-    constituent_path = (
-        Path(args.history_file) if args.history_file else CONSTITUENT_HISTORY_FILE
-    )
-
     try:
-        run(
-            constituent_path=constituent_path,
-            batch_size=args.batch_size,
-            dry_run=args.dry_run,
-        )
-    except FileNotFoundError as exc:
-        logger.error("%s", exc)
-        sys.exit(1)
+        run(batch_size=args.batch_size, dry_run=args.dry_run)
     except Exception:
         logger.exception("Backfill failed")
         sys.exit(1)

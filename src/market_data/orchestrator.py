@@ -5,34 +5,21 @@ Daily runner for the market_data pipeline.
 
 Each run executes in order:
 
-  1. ONBOARD       — pick the next `--batch-size` tickers from tickers.csv that
-                     haven't been fetched yet, and pull their full 10-year history.
+  0. TICKERS       — weekly: refresh tickers.csv and the S&P 500 membership history.
+  1. ONBOARD       — pull the history of the next `--batch-size` tickers from
+                     tickers.csv that are not in the store yet.
+  2. UPDATE        — bring every onboarded ticker up to the last finished session,
+                     starting from its own last stored day. A ticker whose history
+                     Yahoo has restated (split, dividend) is downloaded again in full.
+  3. ANALYST-ESTIMATES (optional, daily) and FUNDAMENTALS (optional, weekly).
+  4. OPTIONS       — (optional) option chains of the next batch in a rolling cycle.
+  5. INDICES       — (optional) VIX, Treasury yields, Fed Funds futures, S&P 500.
+  6. MACRO         — (optional) FRED series.
+  7. BACKFILL      — (optional) prices of former S&P 500 members, a batch a run.
+  8. MERGE         — (optional) rebuild data/merged.parquet from the ohlcv table.
 
-  2. UPDATE        — for every already-onboarded ticker, pull any new trading days
-                     since the last run and append them to the ohlcv table.
-
-  3. FUNDAMENTALS  — (optional, monthly) snapshot market cap and valuation ratios
-                     for all onboarded tickers via yfinance.
-                     Auto-skipped if last run was <30 days ago.
-
-  3b. ANALYST-ESTIMATES — (optional, daily) snapshot analyst price targets and
-                     recommendation scores for all onboarded equities via yfinance.
-
-  4. OPTIONS       — (optional, daily) fetch option chain snapshots (IV, bid/ask,
-                     open interest) for the next batch of SP500 + sector/broad ETF
-                     tickers. Processes 50 tickers/run across a rolling cycle; cycle
-                     state is tracked in state.json under "options_cycle".
-
-  5. INDICES       — (optional, daily) update VIX, Treasury yields, Fed Funds
-                     futures, and S&P 500 index level.
-
-  6. MACRO         — (optional, daily) update FRED macro series (CPI, GDP,
-                     Fed Funds rate, Treasury spread, unemployment, etc.).
-
-  7. MERGE         — (optional) rebuild data/merged.parquet from the bitemporal
-                     ohlcv table (data/ohlcv/year=YYYY/).
-
-Progress is persisted in state.json so runs are safe to interrupt and resume.
+A step that fails is logged and does not stop the others; the exit code is then 1.
+state.json is saved after every step, so an interrupted run picks up where it was.
 
 Usage
 -----
@@ -46,23 +33,29 @@ Usage
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import logging
+import sys
 import time
-from datetime import date
+from collections.abc import Callable
+from datetime import date, timedelta
 from pathlib import Path
 
 import pandas as pd
 
-from market_data import metrics, resilience, splits
+from market_data import basis, metrics, resilience
 from market_data.config import cfg as _cfg
 from market_data.fetch import (
     DEFAULT_HISTORY_YEARS,
     BatchWriteError,
     TickerBatchWriter,
+    fetch_date_range,
     fetch_history,
     fetch_incremental_with_splits,
 )
+from market_data.market_clock import last_completed_session
+from market_data.storage import read_table
 
 logger = logging.getLogger(__name__)
 
@@ -70,10 +63,10 @@ logger = logging.getLogger(__name__)
 # Paths & defaults
 # ---------------------------------------------------------------------------
 
-STATE_FILE = Path(_cfg.get("paths.state_file", "state.json"))
-TICKERS_FILE = Path(_cfg.get("paths.tickers_file", "tickers.csv"))
+STATE_FILE = _cfg.resolve_path("paths.state_file", "state.json")
+TICKERS_FILE = _cfg.resolve_path("paths.tickers_file", "tickers.csv")
 # Data root: the ohlcv/, options/ ... tables live under it.
-DATA_DIR = Path(_cfg.get("paths.data_dir", "data"))
+DATA_DIR = _cfg.resolve_path("paths.data_dir", "data")
 
 DEFAULT_BATCH_SIZE: int = _cfg.get("collection.batch_size", 50)
 SLEEP_BETWEEN_CALLS: int = _cfg.get("sources.sleep_between_calls.ohlcv", 5)
@@ -81,41 +74,41 @@ TICKER_REFRESH_DAYS: int = _cfg.get("collection.ticker_refresh_days", 90)
 FUNDAMENTALS_REFRESH_DAYS: int = _cfg.get("collection.fundamentals_refresh_days", 30)
 DEFAULT_OPTIONS_BATCH_SIZE: int = _cfg.get("collection.options_batch_size", 50)
 DEFAULT_MAX_EXPIRIES: int = _cfg.get("collection.options_max_expiries", 4)
-# Days a split stays queued for re-download before it is left to the repair script.
-SPLIT_MAX_PENDING_DAYS: int = _cfg.get("splits.max_pending_days", 10)
+# Stored days downloaded again with every update, to notice restated prices.
+OVERLAP_DAYS: int = _cfg.get("basis.overlap_days", 10)
+# After this many days, stop waiting for Yahoo to adjust its history for a split.
+_MAX_WAIT_DAYS = 10
+# Give up on the update after this many failures in a row: the source is down.
+_OUTAGE_STREAK = 25
+# Restated histories held in memory between writes.
+_REFETCH_BATCH = 100
 
 
 # ---------------------------------------------------------------------------
 # State helpers
 # ---------------------------------------------------------------------------
 
+_STATE_DEFAULTS = {
+    "onboarded": [],
+    "last_run": None,
+    "last_ticker_refresh": None,
+    "last_fundamentals_run": None,
+    "options_cycle": [],
+    "fetch_failures": {},
+}
+
+
 def load_state() -> dict:
-    if STATE_FILE.exists():
-        raw = json.loads(STATE_FILE.read_text())
-        return {
-            "onboarded": raw.get("onboarded", []),
-            "last_run": raw.get("last_run"),
-            "last_ticker_refresh": raw.get("last_ticker_refresh"),
-            "last_fundamentals_run": raw.get("last_fundamentals_run"),
-            "options_cycle": raw.get("options_cycle", []),
-            "fetch_failures": raw.get("fetch_failures", {}),
-            "split_refetch_pending": raw.get("split_refetch_pending", {}),
-            "split_refetch_done": raw.get("split_refetch_done", {}),
-        }
-    return {
-        "onboarded": [],
-        "last_run": None,
-        "last_ticker_refresh": None,
-        "last_fundamentals_run": None,
-        "options_cycle": [],
-        "fetch_failures": {},
-        "split_refetch_pending": {},
-        "split_refetch_done": {},
-    }
+    """Read state.json. Keys that other commands keep there are passed through."""
+    stored = json.loads(STATE_FILE.read_text()) if STATE_FILE.exists() else {}
+    return {**copy.deepcopy(_STATE_DEFAULTS), **stored}
 
 
 def save_state(state: dict) -> None:
-    STATE_FILE.write_text(json.dumps(state, indent=2, default=str))
+    """Write state.json in one step, so a crash can't leave half a file."""
+    tmp = STATE_FILE.with_name(STATE_FILE.name + ".tmp")
+    tmp.write_text(json.dumps(state, indent=2, default=str))
+    tmp.replace(STATE_FILE)
 
 
 # ---------------------------------------------------------------------------
@@ -128,7 +121,7 @@ def maybe_refresh_tickers(
     today: date,
 ) -> bool:
     """
-    Refresh tickers.csv if last_ticker_refresh is absent or >90 days ago.
+    Refresh tickers.csv if last_ticker_refresh is absent or too old.
     Returns True if a refresh was performed.
 
     Failures are non-fatal: if the iShares site is down, the pipeline continues
@@ -168,10 +161,8 @@ def maybe_run_fundamentals(
     today: date,
 ) -> bool:
     """
-    Run a fundamentals snapshot if last_fundamentals_run is absent or >30 days ago.
+    Run a fundamentals snapshot if last_fundamentals_run is absent or too old.
     Returns True if fundamentals were fetched this run.
-
-    Failures are non-fatal and logged as warnings.
     """
     last_raw = state.get("last_fundamentals_run")
     if last_raw:
@@ -193,18 +184,13 @@ def maybe_run_fundamentals(
         len(symbols),
         last_raw or "never",
     )
+    from market_data import fetch_fundamentals
+
+    metrics.start_run("fundamentals")
     try:
-        from market_data import fetch_fundamentals
-        metrics.start_run("fundamentals")
-        fetch_fundamentals.run(symbols=symbols)
-        for s in symbols:
-            metrics.record_symbol_result(s, success=True)
+        return fetch_fundamentals.run(symbols=symbols, data_dir=DATA_DIR) > 0
+    finally:
         metrics.finish_run()
-        return True
-    except Exception as exc:
-        logger.warning("Fundamentals fetch failed: %s.", exc, exc_info=True)
-        metrics.finish_run()
-        return False
 
 
 # ---------------------------------------------------------------------------
@@ -216,19 +202,16 @@ def step_analyst_estimates(onboarded: set[str]) -> None:
     Fetch a daily analyst estimates snapshot for all onboarded equity tickers.
 
     ETFs are excluded (no meaningful analyst price targets for fund wrappers).
-    Failures are non-fatal and logged as warnings.
     """
     from market_data import fetch_analyst_estimates
     from market_data.etf_config import ALL_ETFS
 
     symbols = sorted(s for s in onboarded if s not in ALL_ETFS)
     logger.info("ANALYST-ESTIMATES  %d tickers", len(symbols))
+    metrics.start_run("analyst_estimates")
     try:
-        metrics.start_run("analyst_estimates")
-        fetch_analyst_estimates.run(symbols=symbols)
-        metrics.finish_run()
-    except Exception as exc:
-        logger.warning("Analyst estimates fetch failed: %s.", exc, exc_info=True)
+        fetch_analyst_estimates.run(symbols=symbols, data_dir=DATA_DIR)
+    finally:
         metrics.finish_run()
 
 
@@ -283,15 +266,22 @@ def step_options(
     )
 
     metrics.start_run("options")
-    rows_fetched = fetch_options.run(
-        symbols=batch, data_dir=DATA_DIR, max_expiries=max_expiries
-    )
+    try:
+        rows_fetched = fetch_options.run(
+            symbols=batch, data_dir=DATA_DIR, max_expiries=max_expiries
+        )
+    except Exception:
+        metrics.finish_run()
+        raise
 
     # Silent failure detection: warn if all symbols produced no options data
     if batch:
         for s in batch:
             ok = rows_fetched.get(s, 0) > 0
-            metrics.record_symbol_result(s, success=ok, reason=None if ok else "no options data")
+            metrics.record_symbol_result(
+                s, success=ok, rows_written=rows_fetched.get(s, 0),
+                reason=None if ok else "no options data",
+            )
         if not any(rows_fetched.get(s, 0) > 0 for s in batch):
             logger.warning(
                 "OPTIONS silent failure: processed %d symbol(s) but none returned options data",
@@ -299,6 +289,9 @@ def step_options(
             )
 
     metrics.finish_run()
+
+    if not any(rows_fetched.values()):
+        return cycle_done  # probably an outage: try the same tickers next run
 
     updated_cycle = cycle_done | set(batch)
     if remaining_after == 0:
@@ -412,316 +405,298 @@ def step_onboard(
     return newly_onboarded, failed
 
 
-def step_update(
-    to_update: list[str],
-    since: date,
-    state: dict,
-) -> dict[str, int]:
-    """
-    Fetch incremental data for all `to_update` tickers since `since`.
+def _recent_bars(symbols: list[str], since: date) -> dict[str, pd.DataFrame]:
+    """Each symbol's stored date, close and volume from *since* on."""
+    rows = read_table(
+        "ohlcv", DATA_DIR, start_date=since, symbols=symbols,
+        columns=["symbol", "period_start_date", "close", "volume"],
+    ).rename(columns={"period_start_date": "date"})
+    return {str(symbol): bars.sort_values("date") for symbol, bars in rows.groupby("symbol")}
 
-    Returns a dict of {symbol: new_rows_added}.
+
+def step_update(to_update: list[str], state: dict) -> dict[str, int]:
+    """
+    Bring every ticker up to the last finished session.
+
+    Each ticker starts ``OVERLAP_DAYS`` before its own last stored day, so a
+    night that failed for some tickers is made up for the next night, and
+    restated prices are noticed (see ``basis``). Tickers that are up to date
+    cost no request.
+
+    Returns a dict of {symbol: rows written}.
     """
     results: dict[str, int] = {}
-
-    if not to_update:
+    session = last_completed_session()
+    stored = _recent_bars(to_update, session - timedelta(days=400))
+    last_day = {symbol: bars["date"].max() for symbol, bars in stored.items()}
+    pending = [s for s in to_update if s in last_day and last_day[s] < session]
+    logger.info(
+        "UPDATE   %d tickers behind %s  (%d up to date, %d without a bar for 400 days)",
+        len(pending), session, len(last_day) - len(pending), len(to_update) - len(last_day),
+    )
+    if not pending:
         return results
 
-    logger.info("UPDATE   %d tickers  (since %s)", len(to_update), since)
-
-    total_rows = 0
+    newest = max(last_day.values())
+    failures: dict[str, str] = {}
+    restated: list[str] = []
+    streak = attempted = 0
 
     def flush() -> None:
-        nonlocal total_rows
         try:
             counts = writer.flush()
         except BatchWriteError as exc:
             logger.exception("UPDATE   write failed for %d symbol(s)", len(exc.symbols))
-            for symbol in exc.symbols:
-                results[symbol] = 0
-                resilience.record_failure(state, symbol, str(exc))
-                metrics.record_symbol_result(symbol, success=False, reason=str(exc))
+            failures.update(dict.fromkeys(exc.symbols, str(exc)))
             return
         for symbol, added in counts.items():
-            logger.info("%-8s  +%d rows", symbol, added)
             results[symbol] = added
-            total_rows += added
+            if last_day[symbol] < newest - timedelta(days=14) and not added:
+                # Probably delisted. Quarantine ends the nightly requests.
+                failures[symbol] = f"no new bars since {last_day[symbol]}"
+                continue
             resilience.clear_failure(state, symbol)
             metrics.record_symbol_result(symbol, success=True, rows_written=added)
 
     metrics.start_run("update")
-    writer = TickerBatchWriter(DATA_DIR)
-    for i, symbol in enumerate(to_update, 1):
-        prefix = f"[{i:>4}/{len(to_update)}] {symbol:<8}"
+    writer = TickerBatchWriter(DATA_DIR, replace=True)
+    for i, symbol in enumerate(pending, 1):
+        prefix = f"[{i:>4}/{len(pending)}] {symbol:<8}"
+        attempted += 1
         try:
-            df, found_splits = fetch_incremental_with_splits(symbol, since=since)
-            if found_splits:
-                _queue_split(state, symbol, *found_splits[-1])
-            if df.empty:
-                logger.info("%s  up to date", prefix)
-                results[symbol] = 0
-                resilience.clear_failure(state, symbol)
-                metrics.record_symbol_result(symbol, success=True, rows_written=0)
+            fresh, found_splits = fetch_incremental_with_splits(
+                symbol, since=last_day[symbol] - timedelta(days=OVERLAP_DAYS)
+            )
+            if fresh.empty:
+                raise LookupError("no data")
+            streak = 0
+            if (session - last_day[symbol]).days > _MAX_WAIT_DAYS:
+                found_splits = []
+            verdict, rows = basis.compare(stored[symbol], fresh, found_splits)
+            if verdict == "append":
+                writer.add(symbol, rows)
+                logger.info("%s  %d rows", prefix, len(rows))
+            elif verdict == "restated":
+                logger.info("%s  prices restated, downloading the history again", prefix)
+                restated.append(symbol)
+            elif verdict == "wait":
+                logger.warning("%s  split not yet in Yahoo's history, retrying next run", prefix)
             else:
-                writer.add(symbol, df)
+                raise LookupError("download has none of the stored days: another security?")
         except Exception as exc:
-            logger.exception("%s  ERROR", prefix)
-            results[symbol] = 0
-            resilience.record_failure(state, symbol, str(exc))
-            metrics.record_symbol_result(symbol, success=False, reason=str(exc))
-
+            logger.warning("%s  %s", prefix, exc, exc_info=not isinstance(exc, LookupError))
+            failures[symbol] = str(exc) or type(exc).__name__
+            streak += 1
+        if streak >= _OUTAGE_STREAK:
+            logger.error("UPDATE   %d failures in a row, giving up for this run", streak)
+            break
         if writer.full:
             flush()
         time.sleep(SLEEP_BETWEEN_CALLS)
-
     flush()
+
+    done, refused = _replace_restated(restated)
+    results.update(done)
+    failures.update(refused)
+    for symbol, rows in done.items():
+        resilience.clear_failure(state, symbol)
+        metrics.record_symbol_result(symbol, success=True, rows_written=rows)
+
+    outage = streak >= _OUTAGE_STREAK or len(failures) > max(20, attempted // 2)
+    for symbol, reason in failures.items():
+        results[symbol] = 0
+        metrics.record_symbol_result(symbol, success=False, reason=reason)
+        if not outage:  # an outage says nothing about the tickers
+            resilience.record_failure(state, symbol, reason)
     metrics.finish_run()
-
-    # Silent failure detection: if last_run was recent but all symbols returned 0
-    # rows AND the batch is large enough that some data was expected, warn.
-    days_since_last = (date.today() - since).days
-    if to_update and total_rows == 0 and days_since_last >= 2:
-        logger.warning(
-            "UPDATE silent failure: %d symbol(s) updated since %s (%dd ago) "
-            "but 0 total rows written — market may have been closed or "
-            "there may be a data source issue",
-            len(to_update),
-            since,
-            days_since_last,
-        )
-
+    if outage:
+        raise RuntimeError(f"price source failed for {len(failures)} of {attempted} tickers")
     return results
 
 
-def _queue_split(state: dict, symbol: str, split_date: date, ratio: float) -> None:
-    """Queue *symbol* for a history re-download, keeping the date it was first queued.
+def _replace_restated(symbols: list[str]) -> tuple[dict[str, int], dict[str, str]]:
+    """Download these symbols' histories again and replace them.
 
-    A split already resolved (``state["split_refetch_done"]``) is skipped: the
-    update window overlaps the previous run by a day, so it can come back.
+    Returns ({symbol: rows written}, {symbol: why it was left alone}).
     """
-    if state.get("split_refetch_done", {}).get(symbol) == str(split_date):
-        return
-    pending = state.setdefault("split_refetch_pending", {})
-    added = pending.get(symbol, {}).get("added", str(date.today()))
-    pending[symbol] = {"split_date": str(split_date), "ratio": ratio, "added": added}
-    logger.info("%-8s  split %s (ratio %g), queued for re-download", symbol, split_date, ratio)
-
-
-def step_split_refetch(state: dict) -> set[str]:
-    """
-    Re-download the history of every symbol queued by a split and replace it.
-
-    See ADR 0002.  A symbol leaves ``state["split_refetch_pending"]`` once its
-    history is replaced, once the stored history turns out consistent, once
-    the re-download fails the gate, or after ``splits.max_pending_days``.  A
-    failed download or write, or a download Yahoo has not adjusted yet, stays
-    queued for the next run.  All replacements are written in one call.
-
-    Returns the symbols whose history was replaced.
-    """
-    pending: dict = state.get("split_refetch_pending") or {}
-    if not pending:
-        return set()
-
-    logger.info("SPLITS   re-downloading %d symbol(s)", len(pending))
-    today = date.today()
-    resolved = dict(pending)  # minus whatever is still pending at the end
-    frames: dict[str, pd.DataFrame] = {}
-    for symbol, entry in list(pending.items()):
-        hint = f"run scripts/repair_split_adjustment.py --symbols {symbol}"
-        if (today - date.fromisoformat(entry["added"])).days > SPLIT_MAX_PENDING_DAYS:
-            logger.error(
-                "%-8s  split of %s unresolved since %s, dropped; %s",
-                symbol, entry["split_date"], entry["added"], hint,
-            )
-            del pending[symbol]
-            continue
-        try:
-            fresh, breaks = splits.prepare_refetch(symbol, DATA_DIR)
-        except splits.RefetchRejected as exc:
-            logger.error("%-8s  re-download rejected (%s), stored rows kept; %s", symbol, exc, hint)
-            del pending[symbol]
-        except Exception:  # per-symbol failure, retried next run
-            logger.exception("%-8s  re-download failed, retrying next run", symbol)
-        else:
-            split_date = date.fromisoformat(entry["split_date"])
-            if splits.shows_unadjusted_split(fresh, split_date, entry["ratio"]):
-                logger.warning("%-8s  history not adjusted for the split yet, retrying next run", symbol)
-            elif breaks == 0:
-                logger.info("%-8s  stored history already consistent", symbol)
-                del pending[symbol]
-            else:
+    done: dict[str, int] = {}
+    refused: dict[str, str] = {}
+    for first in range(0, len(symbols), _REFETCH_BATCH):
+        batch = symbols[first : first + _REFETCH_BATCH]
+        stored = basis.load_stored(batch, DATA_DIR)
+        frames: dict[str, pd.DataFrame] = {}
+        for symbol in batch:
+            try:
+                fresh = fetch_date_range(symbol, stored[symbol]["date"].min())
+                basis.check_refetch(stored[symbol], fresh)
                 frames[symbol] = fresh
-        time.sleep(SLEEP_BETWEEN_CALLS)
-
-    replaced: set[str] = set()
-    if frames:
+            except Exception as exc:
+                logger.warning(
+                    "%-8s  history left as it was: %s", symbol, exc,
+                    exc_info=not isinstance(exc, basis.RefetchRejected),
+                )
+                refused[symbol] = str(exc) or type(exc).__name__
+            time.sleep(SLEEP_BETWEEN_CALLS)
         try:
-            rows = splits.apply_refetches(frames, DATA_DIR)
-        except Exception:  # keep them queued, retried next run
-            logger.exception("SPLITS   write failed for %d symbol(s), retrying next run", len(frames))
+            basis.replace_history(frames, DATA_DIR)
+        except Exception as exc:
+            logger.exception("UPDATE   write failed for %d restated symbol(s)", len(frames))
+            refused.update(dict.fromkeys(frames, str(exc)))
         else:
-            replaced = set(frames)
-            for symbol in replaced:
-                del pending[symbol]
-            logger.info("SPLITS   replaced %d rows for %s", rows, ", ".join(sorted(replaced)))
-
-    resolved = {s: e for s, e in resolved.items() if s not in pending}
-
-    done = state.setdefault("split_refetch_done", {})
-    for symbol, entry in resolved.items():
-        done[symbol] = entry["split_date"]
-    state["split_refetch_pending"] = pending
-    return replaced
+            done.update({symbol: len(rows) for symbol, rows in frames.items()})
+    if symbols:
+        logger.info("UPDATE   replaced the history of %d of %d symbols", len(done), len(symbols))
+    return done, refused
 
 
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
-def run(batch_size: int, skip_update: bool, run_merge: bool, run_indices: bool = False, run_macro: bool = False, run_fundamentals: bool = False, run_analyst_estimates: bool = False, run_options: bool = False, options_batch_size: int = 50) -> None:
+def run(
+    batch_size: int,
+    skip_update: bool,
+    run_merge: bool,
+    run_indices: bool = False,
+    run_macro: bool = False,
+    run_fundamentals: bool = False,
+    run_analyst_estimates: bool = False,
+    run_options: bool = False,
+    options_batch_size: int = 50,
+    run_backfill: bool = False,
+) -> list[str]:
+    """Run the pipeline. Returns the names of the steps that failed."""
+    from market_data.etf_config import ALL_ETFS
+
     today = date.today()
-
     state = load_state()
-    onboarded: set[str] = set(state["onboarded"])
-    last_run: date | None = (
-        date.fromisoformat(state["last_run"]) if state["last_run"] else None
-    )
+    failed: list[str] = []
 
-    # --- 0. Auto-refresh ticker list if stale ---
-    refreshed = maybe_refresh_tickers(state, TICKERS_FILE, today)
+    def step(name: str, work: Callable[[], object]) -> None:
+        """Run one step; keep going and save what was done whatever happens."""
+        try:
+            work()
+        except Exception:
+            logger.exception("%s failed", name)
+            failed.append(name)
+        save_state(state)
+
+    if maybe_refresh_tickers(state, TICKERS_FILE, today):
+        state["last_ticker_refresh"] = str(today)
+        step("constituents", _refresh_constituents)
 
     all_tickers = load_ordered_tickers()
-    pending = [t for t in all_tickers if t not in onboarded]
-
-    logger.info(
-        "market_data orchestrator  —  %s  |  tickers=%d  onboarded=%d  pending=%d  last_run=%s",
-        today,
-        len(all_tickers),
-        len(onboarded),
-        len(pending),
-        last_run or "never",
-    )
-    logger.info("Last ticker refresh: %s", state.get("last_ticker_refresh") or "never")
-
-    # --- Report quarantined tickers up front ---
+    listed = set(all_tickers)
+    onboarded: set[str] = set(state["onboarded"])
     quarantined = resilience.quarantined_symbols(state)
     if quarantined:
         logger.warning(
-            "Quarantined tickers (%d) — skipping until failures are resolved: %s",
+            "Quarantined tickers (%d), retried monthly: %s",
             len(quarantined),
             ", ".join(quarantined[:20]) + (" …" if len(quarantined) > 20 else ""),
         )
+    skip = set(quarantined)
+    pending = [t for t in all_tickers if t not in onboarded and t not in skip]
+    logger.info(
+        "market_data orchestrator  —  %s  |  tickers=%d  onboarded=%d  pending=%d  last_run=%s",
+        today, len(all_tickers), len(onboarded), len(pending), state["last_run"] or "never",
+    )
 
-    # --- 1a. Priority-onboard ETFs (outside the normal batch limit) ---
-    # ETFs sit at the bottom of tickers.csv (NaN market_value sorts last) so
-    # without this pre-pass they would wait until all ~1,500 stock tickers are
-    # onboarded.  There are at most 19 ETFs, so this adds <2 minutes once.
-    from market_data.etf_config import ALL_ETFS
-    quarantined_set = set(quarantined)
-    etf_pending = [
-        t for t in ALL_ETFS
-        if t not in onboarded and t in set(all_tickers) and t not in quarantined_set
-    ]
-    etf_newly_onboarded: set[str] = set()
-    if etf_pending:
-        logger.info("ETFs pending onboarding: %s", etf_pending)
-        etf_newly_onboarded, _ = step_onboard(
-            etf_pending, batch_size=len(etf_pending), onboarded=onboarded, state=state
-        )
-        onboarded |= etf_newly_onboarded
+    # Tickers onboarded below get their history now and need no update. Former
+    # index members from the backfill may still trade, so they are kept current.
+    extra = [t for t in state.get("backfill_completed", []) if t not in listed]
+    to_update = [t for t in [*all_tickers, *extra] if t in onboarded | set(extra) and t not in skip]
 
-    # --- 1b. Onboard new stock tickers (batch-limited, ETFs excluded) ---
-    non_etf_pending = [t for t in pending if t not in set(ALL_ETFS) and t not in quarantined_set]
-    newly_onboarded, _failed = step_onboard(non_etf_pending, batch_size, onboarded, state=state)
-    onboarded |= newly_onboarded
+    def onboard(names: list[str], limit: int) -> None:
+        added, _ = step_onboard(names, limit, onboarded, state=state)
+        onboarded.update(added)
+        state["onboarded"] = sorted(onboarded)
 
-    all_newly_onboarded = etf_newly_onboarded | newly_onboarded
+    # ETFs sit at the bottom of tickers.csv, so they go first, outside the limit.
+    etfs = [t for t in ALL_ETFS if t in set(pending)]
+    if etfs:
+        step("onboard ETFs", lambda: onboard(etfs, len(etfs)))
+    step("onboard", lambda: onboard([t for t in pending if t not in set(ALL_ETFS)], batch_size))
 
-    # --- 2. Incremental updates ---
-    if not skip_update and last_run:
-        # Update tickers that were already onboarded before this run
-        # (newly onboarded ones just got full history; no need to update them)
-        to_update = [
-            t for t in all_tickers
-            if t in onboarded and t not in all_newly_onboarded and t not in quarantined_set
-        ]
-        step_update(to_update, since=last_run, state=state)
-    elif not skip_update and not last_run:
-        logger.info("UPDATE   skipped — no previous run date in state.json")
-
-    # --- 2b. Re-download history of symbols that split (ADR 0002) ---
     if not skip_update:
-        step_split_refetch(state)
+        step("update", lambda: step_update(to_update, state))
 
-    # --- 3. Optional fundamentals snapshot (auto-throttled to monthly) ---
-    fundamentals_ran = False
-    if run_fundamentals:
-        fundamentals_ran = maybe_run_fundamentals(state, onboarded, today)
-
-    # --- 3b. Optional analyst estimates snapshot (daily, no throttle) ---
-    if run_analyst_estimates:
-        step_analyst_estimates(onboarded)
-
-    # --- 4. Optional options chain batch ---
-    updated_options_cycle: set[str] | None = None
-    if run_options:
-        updated_options_cycle = step_options(
-            state, onboarded, batch_size=options_batch_size, max_expiries=DEFAULT_MAX_EXPIRIES
-        )
-
-    # --- 5. Optional indices update ---
     if run_indices:
-        from market_data import fetch_indices
-        metrics.start_run("indices")
-        fetch_indices.run()
-        metrics.finish_run()
-
-    # --- 6. Optional macro update ---
+        step("indices", _run_indices)
     if run_macro:
-        from market_data import fetch_macro
-        metrics.start_run("macro")
-        fetch_macro.run()
-        metrics.finish_run()
+        step("macro", _run_macro)
+    if run_analyst_estimates:
+        step("analyst_estimates", lambda: step_analyst_estimates(onboarded))
+    if run_fundamentals:
 
-    # --- 7. Persist state ---
-    state["onboarded"] = sorted(onboarded)
+        def fundamentals() -> None:
+            if maybe_run_fundamentals(state, onboarded, today):
+                state["last_fundamentals_run"] = str(today)
+
+        step("fundamentals", fundamentals)
+    if run_options:
+
+        def options() -> None:
+            covered = step_options(
+                state, onboarded, batch_size=options_batch_size, max_expiries=DEFAULT_MAX_EXPIRIES
+            )
+            state["options_cycle"] = sorted(covered)
+
+        step("options", options)
+
     state["last_run"] = str(today)
-    if refreshed:
-        state["last_ticker_refresh"] = str(today)
-    if fundamentals_ran:
-        state["last_fundamentals_run"] = str(today)
-    if updated_options_cycle is not None:
-        state["options_cycle"] = sorted(updated_options_cycle)
-    # fetch_failures was updated in-place by step_onboard / step_update
     save_state(state)
 
-    # --- 8. Summary ---
-    remaining = len([t for t in all_tickers if t not in onboarded])
-    final_quarantined = resilience.quarantined_symbols(state)
-    logger.info(
-        "Done.  Onboarded: %d/%d  |  Remaining: %d  |  Quarantined: %d",
-        len(onboarded),
-        len(all_tickers),
-        remaining,
-        len(final_quarantined),
-    )
-    if final_quarantined:
-        logger.warning(
-            "Quarantined (%d) — run with --show-failures for details: %s",
-            len(final_quarantined),
-            ", ".join(final_quarantined[:10]) + (" …" if len(final_quarantined) > 10 else ""),
-        )
-    if remaining > 0 and batch_size > 0:
-        eta = (remaining + batch_size - 1) // batch_size
-        logger.info(
-            "At %d tickers/day  →  ~%d more day(s) to full coverage", batch_size, eta
-        )
+    if run_backfill:
+        from market_data import fetch_backfill
 
-    # --- 9. Optional merge ---
+        # Reads and writes state.json itself.
+        try:
+            fetch_backfill.run(data_dir=DATA_DIR)
+        except Exception:
+            logger.exception("backfill failed")
+            failed.append("backfill")
     if run_merge:
         from market_data import merge
-        merge.run(DATA_DIR)
+
+        try:
+            merge.run(DATA_DIR)
+        except Exception:
+            logger.exception("merge failed")
+            failed.append("merge")
+
+    logger.info(
+        "Done.  Onboarded: %d/%d  |  Quarantined: %d  |  Failed steps: %s",
+        len(onboarded & listed), len(all_tickers),
+        len(resilience.quarantined_symbols(state)), ", ".join(failed) or "none",
+    )
+    return failed
+
+
+def _refresh_constituents() -> None:
+    from market_data import fetch_constituent_history
+
+    fetch_constituent_history.run(DATA_DIR / "constituent_history.parquet")
+
+
+def _run_indices() -> None:
+    from market_data import fetch_indices
+
+    metrics.start_run("indices")
+    try:
+        fetch_indices.run()
+    finally:
+        metrics.finish_run()
+
+
+def _run_macro() -> None:
+    from market_data import fetch_macro
+
+    metrics.start_run("macro")
+    try:
+        fetch_macro.run(data_dir=DATA_DIR)
+    finally:
+        metrics.finish_run()
 
 
 def main() -> None:
@@ -789,9 +764,14 @@ def main() -> None:
         metavar="N",
         help=f"Tickers to process per options run (default: {DEFAULT_OPTIONS_BATCH_SIZE}).",
     )
+    parser.add_argument(
+        "--backfill",
+        action="store_true",
+        help="Also fetch prices for the next batch of former S&P 500 members.",
+    )
     args = parser.parse_args()
 
-    run(
+    failed = run(
         batch_size=args.batch_size,
         skip_update=args.no_update,
         run_merge=args.merge,
@@ -801,7 +781,10 @@ def main() -> None:
         run_analyst_estimates=args.analyst_estimates,
         run_options=args.options,
         options_batch_size=args.options_batch_size,
+        run_backfill=args.backfill,
     )
+    if failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":

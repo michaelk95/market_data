@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from market_data.health import health_check
+from market_data.health import FRESHNESS_WINDOWS, health_check
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -45,10 +45,12 @@ def _single_type_dir(tmp_path: Path, data_type: str, age_days: float) -> Path:
 class TestReportStructure:
     EXPECTED_KEYS = frozenset({"last_updated", "expected_within_days", "is_stale", "age_days"})
 
-    def test_all_four_data_types_present(self, tmp_path):
+    def test_all_tables_present(self, tmp_path):
         root = tmp_path / "data"
         result = health_check(data_dir=root)
-        assert set(result.keys()) == {"ohlcv", "options", "fundamentals", "macro"}
+        assert set(result.keys()) == {
+            "ohlcv", "options", "fundamentals", "macro", "indices", "analyst_estimates",
+        }
 
     def test_each_entry_has_required_keys(self, tmp_path):
         root = tmp_path / "data"
@@ -112,7 +114,7 @@ class TestMissingData:
 # ---------------------------------------------------------------------------
 
 class TestFreshData:
-    def test_ohlcv_fresh_within_2_days(self, tmp_path):
+    def test_ohlcv_fresh_within_5_days(self, tmp_path):
         root = _single_type_dir(tmp_path, "ohlcv", age_days=1.0)
         result = health_check(data_dir=root)
         assert result["ohlcv"]["is_stale"] is False
@@ -122,8 +124,8 @@ class TestFreshData:
         result = health_check(data_dir=root)
         assert result["options"]["is_stale"] is False
 
-    def test_fundamentals_fresh_within_35_days(self, tmp_path):
-        root = _single_type_dir(tmp_path, "fundamentals", age_days=30.0)
+    def test_fundamentals_fresh_within_14_days(self, tmp_path):
+        root = _single_type_dir(tmp_path, "fundamentals", age_days=10.0)
         result = health_check(data_dir=root)
         assert result["fundamentals"]["is_stale"] is False
 
@@ -135,7 +137,7 @@ class TestFreshData:
     def test_fresh_expected_within_days_correct(self, tmp_path):
         root = _single_type_dir(tmp_path, "ohlcv", age_days=0.5)
         result = health_check(data_dir=root)
-        assert result["ohlcv"]["expected_within_days"] == 2
+        assert result["ohlcv"]["expected_within_days"] == 5
 
     def test_fresh_age_days_is_reasonable(self, tmp_path):
         root = _single_type_dir(tmp_path, "ohlcv", age_days=1.0)
@@ -154,8 +156,8 @@ class TestFreshData:
 # ---------------------------------------------------------------------------
 
 class TestStaleData:
-    def test_ohlcv_stale_beyond_2_days(self, tmp_path):
-        root = _single_type_dir(tmp_path, "ohlcv", age_days=3.0)
+    def test_ohlcv_stale_beyond_5_days(self, tmp_path):
+        root = _single_type_dir(tmp_path, "ohlcv", age_days=6.0)
         result = health_check(data_dir=root)
         assert result["ohlcv"]["is_stale"] is True
 
@@ -164,7 +166,7 @@ class TestStaleData:
         result = health_check(data_dir=root)
         assert result["options"]["is_stale"] is True
 
-    def test_fundamentals_stale_beyond_35_days(self, tmp_path):
+    def test_fundamentals_stale_beyond_14_days(self, tmp_path):
         root = _single_type_dir(tmp_path, "fundamentals", age_days=40.0)
         result = health_check(data_dir=root)
         assert result["fundamentals"]["is_stale"] is True
@@ -175,9 +177,9 @@ class TestStaleData:
         assert result["macro"]["is_stale"] is True
 
     def test_stale_age_days_is_reasonable(self, tmp_path):
-        root = _single_type_dir(tmp_path, "ohlcv", age_days=5.0)
+        root = _single_type_dir(tmp_path, "ohlcv", age_days=6.0)
         result = health_check(data_dir=root)
-        assert 4.9 < result["ohlcv"]["age_days"] < 5.1
+        assert 5.9 < result["ohlcv"]["age_days"] < 6.1
 
     def test_stale_expected_within_days_correct(self, tmp_path):
         root = _single_type_dir(tmp_path, "macro", age_days=10.0)
@@ -185,12 +187,12 @@ class TestStaleData:
         assert result["macro"]["expected_within_days"] == 7
 
     def test_stale_last_updated_is_datetime(self, tmp_path):
-        root = _single_type_dir(tmp_path, "ohlcv", age_days=5.0)
+        root = _single_type_dir(tmp_path, "ohlcv", age_days=6.0)
         result = health_check(data_dir=root)
         assert isinstance(result["ohlcv"]["last_updated"], datetime)
 
     def test_stale_data_logs_warning(self, tmp_path, caplog):
-        root = _single_type_dir(tmp_path, "ohlcv", age_days=5.0)
+        root = _single_type_dir(tmp_path, "ohlcv", age_days=6.0)
         with caplog.at_level(logging.WARNING, logger="market_data.health"):
             health_check(data_dir=root)
         assert any("stale" in r.message.lower() for r in caplog.records)
@@ -217,7 +219,7 @@ class TestSummaryLogging:
 
     def test_summary_info_when_all_fresh(self, tmp_path, caplog):
         root = tmp_path / "data"
-        for dt in ("ohlcv", "options", "fundamentals", "macro"):
+        for dt in FRESHNESS_WINDOWS:
             _write_parquet(root / dt / "TEST.parquet", age_days=0.1)
         with caplog.at_level(logging.INFO, logger="market_data.health"):
             health_check(data_dir=root)

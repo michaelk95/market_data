@@ -24,10 +24,13 @@ collection:
   options_max_expiries: 4
 
   # Days between full ticker-list refreshes (iShares holdings re-download)
-  ticker_refresh_days: 90
+  ticker_refresh_days: 7
 
-  # Days between fundamentals snapshots (monthly cadence)
-  fundamentals_refresh_days: 30
+  # Days between fundamentals snapshots
+  fundamentals_refresh_days: 7
+
+  # Former S&P 500 members to fetch per run with --backfill
+  backfill_batch_size: 50
 
   # Earliest date for bootstrapping FRED macro series
   macro_start: "1990-01-01"
@@ -85,16 +88,23 @@ paths:
 sources:
   # Seconds to sleep between successive yfinance API calls — be polite
   sleep_between_calls:
-    ohlcv:         5
+    ohlcv:         2
     options:       5
     fundamentals:  2
     analyst_estimates: 2
     indices:       3
+    tiingo:        75   # the free plan allows 50 requests an hour
 
 # ---------------------------------------------------------------------------
-# splits: re-downloading OHLCV history after a stock split (ADR 0002)
+# basis: noticing prices that Yahoo has restated (ADR 0003)
 # ---------------------------------------------------------------------------
-splits:
+basis:
+  # Stored days downloaded again with every update
+  overlap_days: 10
+
+  # Relative close difference that counts as a restatement
+  tolerance: 0.00005
+
   # Share of the stored dates a re-download must cover to replace them
   min_coverage: 0.98
 
@@ -104,22 +114,6 @@ splits:
 
   # |day-over-day change| in log(stored close / new close) that counts as a break
   break_threshold: 0.15
-
-  # Relative tolerance when matching a price jump to a split ratio
-  ratio_tolerance: 0.05
-
-  # Days either side of yfinance's split date to look for the price jump
-  jump_window_days: 5
-
-  # Days a split stays queued (e.g. Yahoo not adjusted yet, failed downloads)
-  # before it is dropped and left to scripts/repair_split_adjustment.py
-  max_pending_days: 10
-
-  # Split factors (and reverses) scripts/repair_split_adjustment.py looks for
-  candidate_factors: [1.25, 1.5, 2, 2.5, 3, 4, 5, 6, 7, 8, 10, 12, 15, 20, 25, 30, 40, 50, 75, 100]
-
-  # Where scripts/repair_split_adjustment.py caches its downloads
-  repair_cache_dir: "logs/split_repair_cache"
 
 # ---------------------------------------------------------------------------
 # resilience: retry and failure-quarantine settings
@@ -135,12 +129,17 @@ resilience:
   # Consecutive failures before a ticker is quarantined (skipped by the pipeline)
   quarantine_threshold: 5
 
+  # Days after which a quarantined ticker is tried again
+  quarantine_retry_days: 30
+
 # ---------------------------------------------------------------------------
 # health: maximum acceptable age (days) for each data type
 # ---------------------------------------------------------------------------
 health:
   freshness_days:
-    ohlcv:         2   # daily equity prices
-    options:       14  # options cycle covers ~500 tickers over ~10 days
-    fundamentals:  35  # monthly snapshot run
-    macro:         7   # FRED data; some series are monthly
+    ohlcv:             5   # nothing is written on weekends and holidays
+    indices:           5
+    options:           14  # options cycle covers ~500 tickers over ~10 days
+    fundamentals:      14  # weekly snapshot run
+    analyst_estimates: 4
+    macro:             7   # FRED data; some series are monthly

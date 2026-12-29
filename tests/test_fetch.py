@@ -264,9 +264,9 @@ def write_calls(monkeypatch):
     calls: list[pd.DataFrame] = []
     real = fetch.write_table_counts
 
-    def spy(df, table, data_dir):
+    def spy(df, table, data_dir, **kwargs):
         calls.append(df)
-        return real(df, table, data_dir)
+        return real(df, table, data_dir, **kwargs)
 
     monkeypatch.setattr(fetch, "write_table_counts", spy)
     return calls
@@ -329,7 +329,7 @@ class TestTickerBatchWriter:
         assert writer.flush() == {"AAA": 1}
 
     def test_failed_flush_raises_with_symbols_and_clears_buffer(self, tmp_path, monkeypatch):
-        def boom(df, table, data_dir):
+        def boom(df, table, data_dir, **kwargs):
             raise OSError("disk full")
 
         monkeypatch.setattr(fetch, "write_table_counts", boom)

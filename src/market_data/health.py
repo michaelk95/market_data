@@ -7,12 +7,7 @@ health_check() scans each data directory and verifies that its most recently
 modified Parquet file is within the expected update-frequency window.  Stale
 or missing data types are logged as warnings; fresh ones at INFO level.
 
-Expected freshness windows
---------------------------
-  ohlcv          2 days  (daily equity prices)
-  options        14 days (options cycle covers ~500 tickers over ~10 days)
-  fundamentals   35 days (monthly snapshot run)
-  macro           7 days (FRED data; some series are monthly)
+The windows are ``health.freshness_days`` in ``config.yaml``.
 
 Usage
 -----
@@ -41,20 +36,23 @@ _SUBDIR_NAMES: dict[str, str] = {
     "options": "options",
     "fundamentals": "fundamentals",
     "macro": "macro",
+    "indices": "indices",
+    "analyst_estimates": "analyst_estimates",
 }
 
-# Maximum acceptable age (days) for the most recently modified file
-FRESHNESS_WINDOWS: dict[str, int] = _cfg.get(
-    "health.freshness_days",
-    {
-        "ohlcv": 2,
-        "options": 14,
-        "fundamentals": 35,
-        "macro": 7,
-    },
-)
+# Maximum acceptable age (days) for the most recently modified file. Prices get
+# 5: nothing is written on weekends and holidays, when there is nothing new.
+FRESHNESS_WINDOWS: dict[str, int] = {
+    "ohlcv": 5,
+    "options": 14,
+    "fundamentals": 14,
+    "macro": 7,
+    "indices": 5,
+    "analyst_estimates": 4,
+    **_cfg.get("health.freshness_days", {}),
+}
 
-_DEFAULT_DATA_DIR = Path(_cfg.get("paths.data_dir", "data"))
+_DEFAULT_DATA_DIR = _cfg.resolve_path("paths.data_dir", "data")
 
 
 def _find_parquet_files(data_subdir: Path) -> list[Path]:

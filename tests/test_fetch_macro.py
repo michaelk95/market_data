@@ -2,26 +2,25 @@
 from __future__ import annotations
 
 import datetime
-import logging
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
 import pytest
 
+from market_data import fetch_macro
 from market_data.fetch_macro import (
     _DEFAULT_LOOKBACK_DAYS,
     _VINTAGE_CHUNK_YEARS,
     DEFAULT_START,
     SERIES_LOOKBACK_DAYS,
     _derive_realtime_end,
-    _detect_revisions,
     _fetch_all_releases_chunked,
-    _recompute_revision_ranks,
+    clean_vintages,
     fetch_series_vintages,
     update_series,
 )
-from market_data.schema import PARTITION_COLS, DataSource, ReportTimeMarker
-from market_data.storage import write_table
+from market_data.schema import DataSource, ReportTimeMarker
+from market_data.storage import read_macro_as_of, read_table, write_table
 
 # ---------------------------------------------------------------------------
 # Shared fixture — mimics what fredapi.get_series_all_releases actually returns.
@@ -407,116 +406,73 @@ class TestUpdateSeries:
         assert first == 1
         assert second == 0
 
-    def test_revision_detected_logging(self, tmp_path, caplog):
-        """A new vintage for an already-known observation period is logged as a revision."""
-        period = datetime.date(2019, 10, 1)
-        first_vintage = pd.DataFrame([_seed_row("GDPC1", period, datetime.date(2020, 1, 30))])
-        write_table(first_vintage, "macro", tmp_path)
-
-        second_vintage = pd.DataFrame([{
-            **_seed_row("GDPC1", period, datetime.date(2020, 3, 26)),
-            "value": 19.2,
-            "valid_to_date": datetime.date(9999, 12, 31),
-            "revision_rank": 2,
-        }])
-
-        with (
-            caplog.at_level(logging.INFO, logger="market_data.fetch_macro"),
-            patch(
-                "market_data.fetch_macro.fetch_series_vintages",
-                return_value=second_vintage,
-            ),
-        ):
-            update_series("GDPC1", api_key="test", start=DEFAULT_START, data_dir=tmp_path)
-
-        revision_logs = [r for r in caplog.records if "Revision detected" in r.message]
-        assert len(revision_logs) >= 1
-        assert "GDPC1" in revision_logs[0].message
-
-    def test_revision_rank_recomputed_after_incremental(self, tmp_path):
-        """After an incremental write adds a new vintage, stored ranks are corrected."""
-        period = datetime.date(2019, 10, 1)
-        first = pd.DataFrame([_seed_row("GDPC1", period, datetime.date(2020, 1, 30))])
-        write_table(first, "macro", tmp_path)
-
-        second = pd.DataFrame([{
-            **_seed_row("GDPC1", period, datetime.date(2020, 3, 26)),
-            "revision_rank": 99,  # deliberately wrong — should be fixed by recompute
-        }])
-
-        with patch("market_data.fetch_macro.fetch_series_vintages", return_value=second):
-            update_series("GDPC1", api_key="test", start=DEFAULT_START, data_dir=tmp_path)
-
-        stored = pd.read_parquet(tmp_path / "macro" / "data.parquet")
-        stored = stored[stored["series_id"] == "GDPC1"].sort_values("report_date")
-        assert list(stored["revision_rank"]) == [1, 2]
-
-    def test_revision_rank_recomputed_partitioned_layout(self, tmp_path, monkeypatch):
-        """If the macro table is ever year-partitioned, _recompute_revision_ranks
-        still discovers and rewrites every partition file for the series."""
-        # Simulate a partitioned macro layout.  PARTITION_COLS is a shared dict,
-        # so in-place setitem is visible to fetch_macro's imported reference.
-        monkeypatch.setitem(PARTITION_COLS, "macro", ["year"])
-
-        period_2019 = datetime.date(2019, 10, 1)
-        period_2020 = datetime.date(2020, 1, 1)
-
-        part_2019 = pd.DataFrame([
-            {**_seed_row("GDPC1", period_2019, datetime.date(2020, 1, 30)), "revision_rank": 99},
-            {**_seed_row("GDPC1", period_2019, datetime.date(2020, 3, 26)), "revision_rank": 99},
-        ])
-        part_2020 = pd.DataFrame([
-            {**_seed_row("GDPC1", period_2020, datetime.date(2020, 4, 30)), "revision_rank": 99},
-        ])
-
-        dir_2019 = tmp_path / "macro" / "year=2019"
-        dir_2020 = tmp_path / "macro" / "year=2020"
-        dir_2019.mkdir(parents=True)
-        dir_2020.mkdir(parents=True)
-        part_2019.to_parquet(dir_2019 / "data.parquet", index=False)
-        part_2020.to_parquet(dir_2020 / "data.parquet", index=False)
-
-        _recompute_revision_ranks("GDPC1", tmp_path)
-
-        stored_2019 = pd.read_parquet(dir_2019 / "data.parquet").sort_values("report_date")
-        stored_2020 = pd.read_parquet(dir_2020 / "data.parquet").sort_values("report_date")
-
-        assert list(stored_2019["revision_rank"]) == [1, 2]
-        assert list(stored_2020["revision_rank"]) == [1]
-
 
 # ---------------------------------------------------------------------------
-# TestDetectRevisions
+# clean_vintages() and the table as a whole
 # ---------------------------------------------------------------------------
 
+_Q4 = datetime.date(2019, 10, 1)
 
-class TestDetectRevisions:
-    """Unit tests for _detect_revisions()."""
 
-    def _make_df(self, period, report_date, value=19.0) -> pd.DataFrame:
-        return pd.DataFrame([_seed_row("GDPC1", period, report_date)])
+def _vintages(*rows: tuple[str, float], series: str = "GDPC1") -> pd.DataFrame:
+    return pd.DataFrame([
+        {**_seed_row(series, _Q4, datetime.date.fromisoformat(day)), "value": value}
+        for day, value in rows
+    ])
 
-    def test_returns_zero_when_existing_empty(self):
-        new_df = self._make_df(datetime.date(2019, 10, 1), datetime.date(2020, 1, 30))
-        assert _detect_revisions("GDPC1", pd.DataFrame(), new_df) == 0
 
-    def test_returns_zero_when_new_empty(self):
-        existing = self._make_df(datetime.date(2019, 10, 1), datetime.date(2020, 1, 30))
-        assert _detect_revisions("GDPC1", existing, pd.DataFrame()) == 0
+class TestCleanVintages:
+    def test_repeats_are_dropped_and_revisions_kept(self):
+        out = clean_vintages(_vintages(
+            ("2020-01-30", 1.0), ("2020-02-15", 1.0), ("2020-03-26", 2.0),
+            ("2020-04-01", 2.0), ("2020-06-25", 1.0),
+        ))
+        assert [str(d) for d in out["report_date"]] == ["2020-01-30", "2020-03-26", "2020-06-25"]
+        assert out["revision_rank"].tolist() == [1, 2, 3]
+        assert [str(d) for d in out["valid_to_date"]] == ["2020-03-25", "2020-06-24", "9999-12-31"]
 
-    def test_detects_new_vintage_for_known_period(self):
-        existing = self._make_df(datetime.date(2019, 10, 1), datetime.date(2020, 1, 30))
-        new_df = self._make_df(datetime.date(2019, 10, 1), datetime.date(2020, 3, 26))
-        assert _detect_revisions("GDPC1", existing, new_df) == 1
+    def test_market_rate_is_known_the_next_business_day(self):
+        """Dated by download, the whole history would be invisible to a backtest."""
+        rows = _vintages(("2026-04-05", 0.5), ("2026-04-06", 0.5), series="T10Y2Y")
+        rows["period_start_date"] = datetime.date(2020, 1, 3)  # a Friday
+        out = clean_vintages(rows)
+        assert out["report_date"].tolist() == [datetime.date(2020, 1, 6)]
 
-    def test_ignores_new_periods(self):
-        """A brand-new observation period is not a revision."""
-        existing = self._make_df(datetime.date(2019, 10, 1), datetime.date(2020, 1, 30))
-        new_df = self._make_df(datetime.date(2020, 1, 1), datetime.date(2020, 4, 29))
-        assert _detect_revisions("GDPC1", existing, new_df) == 0
 
-    def test_ignores_already_known_vintage(self):
-        """Re-fetching an already-stored (period, report_date) pair is not a revision."""
-        existing = self._make_df(datetime.date(2019, 10, 1), datetime.date(2020, 1, 30))
-        new_df = self._make_df(datetime.date(2019, 10, 1), datetime.date(2020, 1, 30))
-        assert _detect_revisions("GDPC1", existing, new_df) == 0
+def test_nightly_runs_add_nothing_when_nothing_is_revised(tmp_path, monkeypatch):
+    """FRED repeats every old observation, dated at the start of the window."""
+    monkeypatch.setattr(fetch_macro, "_load_api_key", lambda: "key")
+    truth = [("2020-01-30", 1.0), ("2020-03-26", 2.0)]
+
+    def download(self, series_id, realtime_start, realtime_end):
+        rows = [
+            (max(day, realtime_start), value, end) for (day, value), end in
+            zip(truth, [d for d, _ in truth[1:]] + ["9999-12-31"])
+        ]
+        rows = [(d, v) for d, v, end in rows if end > realtime_start and d <= realtime_end]
+        return pd.DataFrame({
+            "realtime_start": pd.to_datetime([d for d, _ in rows]),
+            "date": pd.Timestamp(_Q4), "value": [v for _, v in rows],
+        })
+
+    with patch("fredapi.Fred.get_series_all_releases", download):
+        for _ in range(3):
+            fetch_macro.run(["GDPC1"], start="1990-01-01", data_dir=tmp_path)
+        truth.append(("2026-06-25", 3.0))
+        for _ in range(3):
+            fetch_macro.run(["GDPC1"], start="1990-01-01", data_dir=tmp_path)
+
+    table = read_table("macro", tmp_path)
+    assert list(zip(table["report_date"].astype(str), table["value"])) == truth
+    for day, value in truth:
+        known = read_macro_as_of(["GDPC1"], datetime.date.fromisoformat(day), tmp_path)
+        assert known["value"].tolist() == [value], "exactly one vintage is current"
+
+
+def test_run_cleans_rows_stored_by_older_versions(tmp_path, monkeypatch):
+    monkeypatch.setattr(fetch_macro, "_load_api_key", lambda: "key")
+    write_table(_vintages(("2020-01-30", 1.0), ("2020-02-15", 1.0), ("2020-03-26", 2.0)),
+                "macro", tmp_path)
+    monkeypatch.setattr(fetch_macro, "update_series", lambda *a, **k: 0)
+    fetch_macro.run(["GDPC1"], data_dir=tmp_path)
+    assert read_table("macro", tmp_path)["value"].tolist() == [1.0, 2.0]

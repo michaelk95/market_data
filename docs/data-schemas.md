@@ -65,7 +65,7 @@ Daily price bars for equities and ETFs, from yfinance.
 - **Path:** `data/ohlcv/year=YYYY/data.parquet`
 - **Dedup key:** `symbol`, `period_start_date`
 - **Written by:** `fetch.save_ticker_data` / `fetch.TickerBatchWriter`
-  (pipeline onboarding and updates, `market-data-extend-history`,
+  (pipeline onboarding and updates, `market-data-refresh-history`,
   `market-data-backfill-constituents`).
 - **Bitemporal fields:** `period_start_date` = `period_end_date` =
   `report_date` = the bar's date, `post-market`.
@@ -190,7 +190,8 @@ kept.
 - **Path:** `data/macro/data.parquet`
 - **Dedup key:** `series_id`, `period_start_date`, `report_date`
 - **Written by:** `market-data-fetch-macro` via `storage.write_table`, then
-  `fetch_macro._recompute_revision_ranks` rewrites `revision_rank`.
+  `fetch_macro.clean_vintages` drops vintages that repeat the value before
+  them and rewrites `valid_to_date` and `revision_rank`.
 - **Bitemporal fields:** `period_start_date` = `period_end_date` = the FRED
   observation date (the first day of the month or quarter for monthly and
   quarterly series); `report_date` = FRED `realtime_start`, the day the
@@ -211,9 +212,9 @@ kept.
 | Path | Format | Contents |
 |---|---|---|
 | `data/merged.parquet` | parquet | Flat OHLCV for `paper_trading` (`date, symbol, open, high, low, close, volume`), rebuilt by `market-data-merge`. Derived; safe to regenerate. |
-| `data/constituent_history.parquet` | parquet | S&P 500 membership periods from fja05680/sp500: `ticker`, `index` (`SP500`), `date_added`, `date_removed` (NaT = still a member). A ticker that left and rejoined has several rows. |
+| `data/constituent_history.parquet` | parquet | S&P 500 membership spells from fja05680/sp500: `ticker` (at the time), `symbol` (where its prices are in `ohlcv`; missing if another company has the ticker now), `company`, `index` (`SP500`), `date_added`, `date_removed` (first day out; NaT = still a member), `exit_reason`. A ticker that left and rejoined has several rows. Read it with `constituents.load_constituents`. |
 | `tickers.csv` | csv | The ticker universe from the iShares IWM/IVV holdings: `symbol, name, market_value, index, date_added, date_removed`. Refreshed every `collection.ticker_refresh_days`. |
-| `state.json` | json | Pipeline progress: `onboarded`, `last_run`, `last_ticker_refresh`, `last_fundamentals_run`, `options_cycle`, and the `backfill_*` / `extend_history_*` completed and failure lists. |
+| `state.json` | json | Pipeline progress: `onboarded`, `last_run`, `last_ticker_refresh`, `last_fundamentals_run`, `options_cycle`, `fetch_failures`, `backfill_completed`, `backfill_no_data`, and `history_refresh_done` while a refresh is under way. |
 | `logs/metrics.json` | json | Per-run collection metrics (`metrics.py`). |
 
 `tickers.csv`, `state.json` and `data/` are the only copy: back them up

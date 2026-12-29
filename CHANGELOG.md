@@ -4,6 +4,52 @@ All notable changes to this project will be documented here.
 
 ---
 
+## [0.15.0] — 2026-12-29 ([#92](https://github.com/michaelk95/market_data/pull/92))
+
+After upgrading, run `market-data-repair` once (see README).
+
+### Fixed
+- **Prices.** Each ticker's history is kept on one adjustment basis: dividends
+  no longer leave a fake return at every ex-date (ADR 0003). A ticker that fails
+  one night is caught up the next instead of keeping a hole. Bars of a session
+  that is still open are not stored. yfinance hid its errors, so rate limits and
+  outages passed for "no data" and counted towards quarantine; they are now
+  retried, and an outage blames no ticker.
+- **Macro.** Every nightly run stored old observations again as new revisions
+  (some 60 copies each for the daily series), and superseded values were never
+  marked as such. `T10Y2Y` carried its download date as release date, which hid
+  its history from point-in-time queries.
+- **Nightly run.** It deleted the backfill's progress from `state.json`. One
+  failing step, such as a missing FRED key, ended the run before anything was
+  recorded. Each step now stands alone, and the exit code says if one failed.
+- **S&P 500 membership.** The source moved its files, so the download failed.
+  Renamed companies are now linked to the symbol that has their prices, and a
+  reused ticker is no longer taken for the company that had it before.
+- Tickers that left an index were never marked as removed in `tickers.csv`, and
+  a cut-off holdings file would have marked nearly all of them.
+- The version recorded with the data could be the commit of another repository.
+
+### Added
+- `market-data-repair`: brings an older store up to date, with backups.
+- `market-data-refresh-history` replaces `market-data-extend-history`.
+- `market-data-run --backfill`, and Tiingo as a second source for delisted
+  companies when `TIINGO_API_KEY` is set.
+- `constituents.load_constituents` for consumers.
+- `scripts/install_task.ps1` schedules the nightly run and wakes the PC for it.
+- Metrics for every step; health checks for indices and analyst estimates.
+
+### Changed
+- Tickers are refreshed weekly (was 90 days), fundamentals weekly (was monthly).
+- Fundamentals and analyst estimates share one request per ticker and day.
+- Reading a table filters rows while reading, which needs far less memory.
+- Paths in `config.yaml` are relative to that file, not to the current folder.
+- `anthropic` is only installed with the `agent` extra. yfinance >= 1.0 needed.
+
+### Removed
+- `scripts/repair_split_adjustment.py`, `backlog.md`.
+
+---
+
 ## [0.14.0] — 2026-10-21 ([#91](https://github.com/michaelk95/market_data/pull/91))
 
 ### Fixed

@@ -1,6 +1,6 @@
 # 0002 — Re-download a symbol's OHLCV history after a split
 
-Status: accepted (2026-10-20)
+Status: superseded by [0003](0003-keep-ohlcv-on-one-adjustment-basis.md) (accepted 2026-10-20)
 
 ## Context
 

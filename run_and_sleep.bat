@@ -1,40 +1,21 @@
 @echo off
-:: ============================================================
-:: run_and_sleep.bat
-:: Activates the market_data venv, runs the daily pipeline,
-:: logs output, then hibernates the PC.
-:: ============================================================
+:: Nightly run: collect everything, then hibernate the PC. A run that starts
+:: after 6 in the morning (a missed night being made up for) does not hibernate.
+:: scripts\install_task.ps1 schedules it. Log: logs\runner.log
 
-set PROJECT_DIR=D:\market_data
-set VENV_ACTIVATE=%PROJECT_DIR%\.venv\Scripts\activate.bat
-set LOG_FILE=%PROJECT_DIR%\logs\runner.log
+:: The folder of this file, so the checkout can live anywhere.
+cd /d "%~dp0"
+set START_HOUR=%time:~0,2%
+if not exist logs mkdir logs
+call .venv\Scripts\activate.bat
 
-:: Move to project directory (required so state.json and data/ resolve correctly)
-cd /d %PROJECT_DIR%
+echo ======== Started: %date% %time% ======== >> logs\runner.log
 
-:: Activate venv
-call %VENV_ACTIVATE%
+:: --options covers 50 tickers a night, --backfill 50 former index members,
+:: --fundamentals skips itself unless the last snapshot is a week old.
+market-data-run --indices --macro --fundamentals --analyst-estimates --options --backfill --merge >> logs\runner.log 2>&1
 
-:: Log start
-echo. >> %LOG_FILE%
-echo ======================================== >> %LOG_FILE%
-echo Started: %date% %time% >> %LOG_FILE%
-echo ======================================== >> %LOG_FILE%
+echo ======== Finished: %date% %time%  (exit code %errorlevel%) ======== >> logs\runner.log
 
-:: Run pipeline — stdout and stderr both go to the log
-:: --indices     : update VIX, Treasury yields, Fed Funds futures (daily)
-:: --macro       : update FRED macro series — CPI, GDP, etc. (daily, incremental)
-:: --fundamentals: snapshot market cap, P/E, margins etc. (auto-skipped if <30 days old)
-:: --analyst-estimates: daily snapshot of analyst price targets + recommendation
-:: --options     : next batch of SP500 option chains (50 tickers/day, cycles ~10 days)
-:: --merge       : rebuild merged.parquet for the backtest engine
-market-data-run --indices --macro --fundamentals --analyst-estimates --options --merge >> %LOG_FILE% 2>&1
-
-:: Log finish
-echo ======================================== >> %LOG_FILE%
-echo Finished: %date% %time% >> %LOG_FILE%
-echo ======================================== >> %LOG_FILE%
-
-:: Hibernate (saves state to disk, safest for unattended use)
-:: To sleep instead, replace with: rundll32.exe powrprof.dll,SetSuspendState 0,1,0
-shutdown /h
+:: Hibernate. To sleep instead: rundll32.exe powrprof.dll,SetSuspendState 0,1,0
+if %START_HOUR% LSS 6 shutdown /h

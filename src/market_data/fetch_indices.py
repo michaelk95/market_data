@@ -27,16 +27,16 @@ from __future__ import annotations
 import argparse
 import logging
 import time
-from datetime import date
-from pathlib import Path
+from datetime import date, timedelta
 
+from market_data import metrics
 from market_data.config import cfg as _cfg
 from market_data.fetch import (
     DEFAULT_HISTORY_YEARS,
+    TickerBatchWriter,
     fetch_history,
     fetch_incremental,
     load_ticker_data,
-    save_ticker_data,
 )
 
 logger = logging.getLogger(__name__)
@@ -44,6 +44,9 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Configuration
 # ---------------------------------------------------------------------------
+
+# Stored days asked for again, to pick up corrections.
+OVERLAP_DAYS = 10
 
 INDEX_SYMBOLS: list[str] = _cfg.get(
     "indices.symbols",
@@ -59,7 +62,7 @@ INDEX_SYMBOLS: list[str] = _cfg.get(
 )
 
 # Data root containing the indices/ table.
-DATA_DIR = Path(_cfg.get("paths.data_dir", "data"))
+DATA_DIR = _cfg.resolve_path("paths.data_dir", "data")
 SLEEP_BETWEEN_CALLS: int = _cfg.get("sources.sleep_between_calls.indices", 3)
 
 
@@ -72,9 +75,10 @@ def update_symbol(symbol: str, history_years: int) -> int:
     Bootstrap or incrementally update a single index/rate symbol.
 
     If the indices table has no rows for the symbol yet, pulls `history_years` of history.
-    Otherwise pulls data since the last stored date.
+    Otherwise pulls data from ``OVERLAP_DAYS`` before the last stored date,
+    writing new days and the ones Yahoo has corrected since.
 
-    Returns the number of new rows added.
+    Returns the number of rows written.
     """
     existing = load_ticker_data(symbol, DATA_DIR, table="indices")
 
@@ -83,14 +87,18 @@ def update_symbol(symbol: str, history_years: int) -> int:
         action = f"bootstrap ({history_years}y)"
     else:
         last_date = existing["date"].max()
-        df = fetch_incremental(symbol, since=last_date)
+        df = fetch_incremental(symbol, since=last_date - timedelta(days=OVERLAP_DAYS))
+        same = df.merge(existing, on=["date", "close"])["date"]
+        df = df[~df["date"].isin(same)]
         action = f"incremental since {last_date}"
 
     if df.empty:
-        logger.info("%s  no data  (%s)", symbol, action)
+        logger.info("%s  nothing new  (%s)", symbol, action)
         return 0
 
-    added = save_ticker_data(symbol, df, DATA_DIR, table="indices")
+    writer = TickerBatchWriter(DATA_DIR, table="indices", replace=True)
+    writer.add(symbol, df)
+    added = writer.flush()[symbol]
     logger.info("%s  +%d rows  (%s)", symbol, added, action)
     return added
 
@@ -105,17 +113,22 @@ def run(symbols: list[str] | None = None, history_years: int = DEFAULT_HISTORY_Y
     logger.info("market_data indices  —  %s", today)
     logger.info("Symbols: %s", ", ".join(targets))
 
-    total_added = 0
+    total_added = failed = 0
     for i, symbol in enumerate(targets):
         try:
             added = update_symbol(symbol, history_years)
             total_added += added
-        except Exception:
+            metrics.record_symbol_result(symbol, success=True, rows_written=added)
+        except Exception as exc:
+            failed += 1
             logger.exception("%s  ERROR", symbol)
+            metrics.record_symbol_result(symbol, success=False, reason=str(exc))
 
         if i < len(targets) - 1:
             time.sleep(SLEEP_BETWEEN_CALLS)
 
+    if failed == len(targets):
+        raise RuntimeError("every index failed")
     logger.info("indices done: %d new rows across %d symbols", total_added, len(targets))
 
 

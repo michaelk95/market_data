@@ -1,28 +1,20 @@
 """
 fetch_constituent_history.py
 ----------------------------
-Downloads and stores historical S&P 500 constituent membership.
+Download S&P 500 membership since 1996 and work out where each member's prices are.
 
-Source: fja05680/sp500 on GitHub (MIT licence)
-  sp500_ticker_start_end.csv — one row per ticker per membership period,
-  with columns: ticker, start_date, end_date (empty = still active).
-  Tickers that rejoined the index after being removed appear as multiple rows.
+Source: https://github.com/fja05680/sp500 (MIT licence). Two of its files:
 
-  URL: https://raw.githubusercontent.com/fja05680/sp500/refs/heads/master/
-       sp500_ticker_start_end.csv
+  S&P 500 Ticker Intervals.csv   one row per membership spell, under the ticker
+                                 the company used at the time
+  inputs/sp500_changes.csv       every addition and removal with its reason,
+                                 renames included
 
-Russell 2000 historical constituent data has no free structured source
-and is not collected here.  Add when a reliable source is identified.
+Yahoo files a company's whole price history under its latest ticker, so a spell
+under an old ticker is linked to the current one by following the renames.
 
-Output: data/constituent_history.parquet
-  Schema:
-    ticker        str           yfinance-compatible symbol
-    index         str           "SP500"
-    date_added    datetime64    date ticker entered the index
-    date_removed  datetime64    date ticker left the index; NaT = still active
-
-  Note: a ticker may appear more than once when it left and later rejoined
-  the index (e.g. AAL: 1996-01-02→1997-01-15, then 2015-03-23→2024-09-23).
+Output: ``data/constituent_history.parquet``; see ``constituents.load_constituents``
+for the columns. There is no free source like this for the Russell 2000.
 
 CLI:  market-data-fetch-constituent-history
 """
@@ -32,6 +24,7 @@ from __future__ import annotations
 import argparse
 import io
 import logging
+import re
 import sys
 from pathlib import Path
 
@@ -39,90 +32,113 @@ import pandas as pd
 import requests
 
 from market_data.config import cfg
+from market_data.constituents import FILE_NAME
 from market_data.resilience import requests_retry
 
 logger = logging.getLogger(__name__)
 
-_TICKER_START_END_URL = (
-    "https://raw.githubusercontent.com/fja05680/sp500/refs/heads/master/"
-    "sp500_ticker_start_end.csv"
-)
+_REPO_URL = "https://raw.githubusercontent.com/fja05680/sp500/master/"
+INTERVALS_URL = _REPO_URL + "S%26P%20500%20Ticker%20Intervals.csv"
+CHANGES_URL = _REPO_URL + "inputs/sp500_changes.csv"
+
+# Tickers whose spells have different names but belong to one company (PG&E).
+_SAME_COMPANY = {"PCG"}
+
+_COLUMNS = [
+    "ticker", "symbol", "company", "index", "date_added", "date_removed", "exit_reason",
+]
 
 
 @requests_retry
-def _fetch_raw() -> str:
-    """Download sp500_ticker_start_end.csv and return the raw text."""
-    resp = requests.get(_TICKER_START_END_URL, timeout=30)
+def _fetch_raw(url: str) -> str:
+    """Download one CSV file and return its text."""
+    resp = requests.get(url, timeout=30)
     resp.raise_for_status()
     return resp.text
 
 
-def parse_ticker_start_end(raw: str) -> pd.DataFrame:
-    """Parse the sp500_ticker_start_end CSV into the constituent history schema.
-
-    Parameters
-    ----------
-    raw:
-        Raw CSV text from the fja05680 dataset.
-
-    Returns
-    -------
-    DataFrame with columns: ticker, index, date_added, date_removed.
-    Rows are sorted by ticker then date_added.  Tickers that rejoined the
-    index appear as separate rows.
-    """
-    df = pd.read_csv(io.StringIO(raw), dtype=str)
+def _read(raw: str, required: set[str]) -> pd.DataFrame:
+    # keep_default_na: a company once traded under the ticker "NA".
+    df = pd.read_csv(io.StringIO(raw), dtype=str, keep_default_na=False)
     df.columns = [c.strip() for c in df.columns]
+    if missing := required - set(df.columns):
+        raise ValueError(f"missing columns {sorted(missing)}; got {df.columns.tolist()}")
+    return df.apply(lambda column: column.str.strip())
 
-    required = {"ticker", "start_date", "end_date"}
-    missing = required - set(df.columns)
-    if missing:
-        raise ValueError(
-            f"Expected columns {required}; missing {missing}. "
-            f"Got: {df.columns.tolist()}"
-        )
 
-    df["ticker"] = df["ticker"].str.strip()
-    df = df[df["ticker"].notna() & (df["ticker"] != "")].copy()
+def parse_history(intervals_csv: str, changes_csv: str) -> pd.DataFrame:
+    """Turn the two source files into the constituent history table."""
+    spells = _read(intervals_csv, {"ticker", "company", "start_date", "end_date"})
+    changes = _read(changes_csv, {"date", "action", "ticker", "reason", "related"})
+    spells = spells[spells["ticker"] != ""].copy()
+    spells["date_added"] = pd.to_datetime(spells["start_date"])
+    spells["date_removed"] = pd.to_datetime(spells["end_date"].replace("", None))
 
-    df["date_added"] = pd.to_datetime(
-        df["start_date"].str.strip(), format="ISO8601", errors="coerce"
+    removals = changes[changes["action"] == "remove"]
+    reason = {(r.ticker, r.date): r.reason for r in removals.itertuples()}
+    renamed = {
+        (r.ticker, r.date): r.related for r in removals.itertuples() if r.reason == "rename"
+    }
+    spells["exit_reason"] = [
+        reason.get((s.ticker, s.end_date), "unknown") if s.end_date else None
+        for s in spells.itertuples()
+    ]
+
+    by_ticker: dict[str, list] = {}
+    for spell in spells.itertuples():
+        by_ticker.setdefault(spell.ticker, []).append(spell)
+
+    def same_company(spell, later) -> bool:
+        if spell.company == later.company or spell.ticker in _SAME_COMPANY:
+            return True
+        # "Jabil Circuit" and "Jabil" are one company. A buyout ends that: Dell
+        # Computer and today's Dell Technologies are different securities.
+        first_words = {re.split(r"\W+", s.company.lower())[0] for s in (spell, later)}
+        return spell.exit_reason != "acquired" and len(first_words) == 1
+
+    def next_spell(spell):
+        """The company's next spell: after a rename, or back in the index later."""
+        new_ticker = renamed.get((spell.ticker, spell.end_date))
+        for later in by_ticker.get(new_ticker or spell.ticker, []):
+            if new_ticker:
+                if later.start_date <= spell.end_date and (
+                    not later.end_date or later.end_date > spell.end_date
+                ):
+                    return later
+            elif later.start_date > spell.start_date and same_company(spell, later):
+                return later
+        return None
+
+    def price_symbol(spell) -> str | None:
+        while spell.end_date and (following := next_spell(spell)):
+            spell = following
+        if any(s.start_date > spell.start_date for s in by_ticker[spell.ticker]):
+            return None  # the ticker belongs to another company now
+        return spell.ticker.replace(".", "-")  # BRK.B is BRK-B on Yahoo
+
+    spells["symbol"] = pd.Series(
+        [price_symbol(s) for s in spells.itertuples()], index=spells.index, dtype=object
     )
-    # Empty end_date means the ticker is still active → NaT
-    df["date_removed"] = pd.to_datetime(
-        df["end_date"].str.strip().replace("", pd.NA), format="ISO8601", errors="coerce"
-    )
-
-    result = df[["ticker", "date_added", "date_removed"]].copy()
-    result.insert(1, "index", "SP500")
-    result = (
-        result.dropna(subset=["date_added"])
-        .sort_values(["ticker", "date_added"])
-        .reset_index(drop=True)
-    )
-
-    n_active = result["date_removed"].isna().sum()
-    n_delisted = result["date_removed"].notna().sum()
-    n_tickers = result["ticker"].nunique()
-    logger.info(
-        "Parsed SP500 constituent history: %d unique tickers, "
-        "%d membership periods (%d active, %d with end date)",
-        n_tickers, len(result), n_active, n_delisted,
-    )
-    return result
+    spells["index"] = "SP500"
+    return spells[_COLUMNS].sort_values(["ticker", "date_added"], ignore_index=True)
 
 
 def run(out_path: Path) -> pd.DataFrame:
-    """Fetch S&P 500 constituent history and write to *out_path* (parquet)."""
+    """Fetch the S&P 500 membership history and write it to *out_path*."""
     logger.info("Fetching S&P 500 constituent history from fja05680/sp500...")
-    raw = _fetch_raw()
-    df = parse_ticker_start_end(raw)
+    df = parse_history(_fetch_raw(INTERVALS_URL), _fetch_raw(CHANGES_URL))
+    current = int(df["date_removed"].isna().sum())
+    if not 480 <= current <= 520:
+        raise ValueError(f"{current} current members; expected about 503")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp = out_path.with_name(out_path.stem + ".tmp.parquet")
     df.to_parquet(tmp, index=False)
     tmp.replace(out_path)
-    logger.info("Saved %d constituent records to %s", len(df), out_path)
+    logger.info(
+        "Saved %d membership spells of %d tickers (%d current members) to %s",
+        len(df), df["ticker"].nunique(), current, out_path,
+    )
     return df
 
 
@@ -131,26 +147,15 @@ def main() -> None:
     setup_logging()
 
     parser = argparse.ArgumentParser(
-        description=(
-            "Fetch S&P 500 historical constituent membership from "
-            "github.com/fja05680/sp500 and save to parquet."
-        )
+        description="Fetch historical S&P 500 membership from github.com/fja05680/sp500."
     )
     parser.add_argument(
-        "--out",
-        default=None,
-        help="Output parquet path (default: data/constituent_history.parquet)",
+        "--out", default=None, help=f"Output parquet path (default: data/{FILE_NAME})"
     )
     args = parser.parse_args()
-
     out_path = (
-        Path(args.out)
-        if args.out
-        else cfg.resolve_path(
-            "paths.constituent_history_file", "data/constituent_history.parquet"
-        )
+        Path(args.out) if args.out else cfg.resolve_path("paths.data_dir", "data") / FILE_NAME
     )
-
     try:
         run(out_path)
     except Exception:

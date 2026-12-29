@@ -44,16 +44,18 @@ def test_incremental_since_last_stored_date(tmp_path):
     with patch.object(fetch_indices, "fetch_history", return_value=_bars([date(2024, 1, 2), date(2024, 1, 3)])):
         fetch_indices.update_symbol("^VIX", history_years=1)
 
-    new = _bars([date(2024, 1, 3), date(2024, 1, 4)])
+    new = _bars([date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)])
+    new.loc[1, "close"] = 15.7  # Yahoo corrected the last day since
     with (
         patch.object(fetch_indices, "fetch_history") as hist,
         patch.object(fetch_indices, "fetch_incremental", return_value=new) as inc,
     ):
-        assert fetch_indices.update_symbol("^VIX", history_years=1) == 1
+        assert fetch_indices.update_symbol("^VIX", history_years=1) == 2
 
     hist.assert_not_called()
-    assert inc.call_args.kwargs["since"] == date(2024, 1, 3)
-    assert len(read_table("indices", tmp_path, symbols=["^VIX"])) == 3
+    assert inc.call_args.kwargs["since"] == date(2023, 12, 24)
+    stored = read_table("indices", tmp_path, symbols=["^VIX"]).sort_values("period_start_date")
+    assert stored["close"].tolist() == [15.5, 15.7, 15.5]
 
 
 def test_other_symbol_still_bootstraps(tmp_path):

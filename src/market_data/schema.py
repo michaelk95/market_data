@@ -34,6 +34,7 @@ class DataSource(str, Enum):
     YFINANCE = "yfinance"
     FRED = "fred"
     ISHARES = "ishares"
+    TIINGO = "tiingo"
 
 
 # ---------------------------------------------------------------------------

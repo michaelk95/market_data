@@ -33,11 +33,12 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime, timedelta, timezone
-from pathlib import Path
+
+from market_data.config import cfg as _cfg
 
 logger = logging.getLogger(__name__)
 
-METRICS_FILE = Path("logs/metrics.json")
+METRICS_FILE = _cfg.resolve_path("paths.metrics_file", "logs/metrics.json")
 RETENTION_DAYS = 90
 
 # Module-level state for the currently active run

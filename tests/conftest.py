@@ -119,3 +119,11 @@ def raw_yfinance_df():
         },
         index=dates,
     )
+
+
+@pytest.fixture(autouse=True)
+def _forget_yahoo_info():
+    """yahoo_info remembers a day's answers; tests must not share them."""
+    from market_data import yahoo_info
+
+    yahoo_info._fetched.clear()

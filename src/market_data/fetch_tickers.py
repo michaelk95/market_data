@@ -53,7 +53,10 @@ TICKER_CORRECTIONS: dict[str, str] = {
 
 # Exclude non-tradeable instruments that appear as ETF line items but have
 # no meaningful price history on yfinance.
-_SKIP_NAME_RE = re.compile(r"\b(CVR|RIGHTS?|ESCROW|WARRANT)\b", re.IGNORECASE)
+_SKIP_NAME_RE = re.compile(r"\b(?:CVR|RIGHTS?|ESCROW|WARRANT)\b", re.IGNORECASE)
+
+# Fewer holdings than this means a broken download.
+MIN_HOLDINGS = {"RUT2000": 1500, "SP500": 450}
 
 HEADERS = {
     "User-Agent": (
@@ -224,7 +227,6 @@ def apply_date_added(
 
     # Build lookups from existing file
     known_date_added = dict(zip(existing_df["symbol"], existing_df["date_added"]))
-    dict(zip(existing_df["symbol"], existing_df["date_removed"]))
 
     # Active tickers: preserve date_added, clear date_removed
     new_df = new_df.copy()
@@ -239,7 +241,7 @@ def apply_date_added(
         # Set date_removed to today only on the first run that detects the drop;
         # subsequent runs preserve the original removal date.
         dropped["date_removed"] = dropped["date_removed"].apply(
-            lambda d: d if d else today
+            lambda d: d if isinstance(d, str) and d else today  # an empty cell reads as NaN
         )
         # Ensure dropped rows have the same columns as new_df
         for col in new_df.columns:
@@ -303,6 +305,10 @@ def run(out_path: Path, today: str | None = None) -> pd.DataFrame:
 
     iwm = clean_holdings(raw_iwm, "RUT2000")
     ivv = clean_holdings(raw_ivv, "SP500")
+
+    # A cut-off file would mark every company it lacks as removed.
+    if len(iwm) < MIN_HOLDINGS["RUT2000"] or len(ivv) < MIN_HOLDINGS["SP500"]:
+        raise ValueError(f"holdings files look cut off: {len(iwm)} RUT2000, {len(ivv)} SP500")
 
     merged = merge_holdings(iwm, ivv)
     merged = _inject_etf_rows(merged)

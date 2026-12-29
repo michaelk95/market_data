@@ -18,12 +18,13 @@ import logging
 import sys
 from pathlib import Path
 
+from market_data.config import cfg as _cfg
 from market_data.storage import read_table
 
 logger = logging.getLogger(__name__)
 
-STATE_FILE = Path("state.json")
-DATA_DIR   = Path("data")  # data root containing ohlcv/
+STATE_FILE = _cfg.resolve_path("paths.state_file", "state.json")
+DATA_DIR = _cfg.resolve_path("paths.data_dir", "data")  # data root containing ohlcv/
 
 
 def stored_symbols(data_dir: Path) -> set[str]:

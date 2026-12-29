@@ -30,12 +30,13 @@ class TestSaveOptionsSnapshot:
         assert (tmp_path / "options" / "year=2024" / "data.parquet").exists()
         assert not (tmp_path / "options" / "AAPL.parquet").exists()
 
-    def test_rows_follow_bitemporal_schema(self, options_df, tmp_path):
+    def test_rows_follow_bitemporal_schema(self, options_df, tmp_path, monkeypatch):
+        monkeypatch.setattr(fetch_options, "report_time_marker", lambda: "during-hours")
         save_options_snapshot(options_df, tmp_path)
         stored = read_table("options", tmp_path)
         assert list(stored.columns) == TABLE_SCHEMAS["options"].names
         assert stored["period_start_date"].iloc[0] == date(2024, 1, 2)
-        assert stored["report_time_marker"].iloc[0] == "pre-market"
+        assert stored["report_time_marker"].iloc[0] == "during-hours"
 
     def test_same_day_rerun_is_idempotent(self, options_df, tmp_path):
         save_options_snapshot(options_df, tmp_path)
