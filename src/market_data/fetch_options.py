@@ -43,7 +43,7 @@ Storage
 -------
 Snapshots are written to the bitemporal ``options`` table
 (data/options/year=YYYY/data.parquet); ``snapshot_date`` becomes
-``period_start_date`` with a ``pre-market`` report_time_marker.  Each run
+``period_start_date`` and report_time_marker says when in the day it was taken.  Each run
 buffers every symbol's chain and writes once, so the year partition is
 rewritten once per run rather than once per symbol.
 
@@ -69,6 +69,7 @@ import yfinance as yf
 
 from market_data.config import cfg as _cfg
 from market_data.flat_tables import OPTIONS_FLAT_COLS, from_flat
+from market_data.market_clock import report_time_marker
 from market_data.resilience import yf_retry
 from market_data.storage import write_table
 
@@ -78,9 +79,9 @@ logger = logging.getLogger(__name__)
 # Configuration
 # ---------------------------------------------------------------------------
 
-DATA_DIR = Path(_cfg.get("paths.data_dir", "data"))
-STATE_FILE = Path(_cfg.get("paths.state_file", "state.json"))
-TICKERS_FILE = Path(_cfg.get("paths.tickers_file", "tickers.csv"))
+DATA_DIR = _cfg.resolve_path("paths.data_dir", "data")
+STATE_FILE = _cfg.resolve_path("paths.state_file", "state.json")
+TICKERS_FILE = _cfg.resolve_path("paths.tickers_file", "tickers.csv")
 
 DEFAULT_BATCH_SIZE: int = _cfg.get("collection.options_batch_size", 50)
 DEFAULT_MAX_EXPIRIES: int = _cfg.get("collection.options_max_expiries", 4)
@@ -224,7 +225,8 @@ def save_options_snapshot(new_df: pd.DataFrame, data_dir: Path = DATA_DIR) -> in
     if new_df.empty:
         return 0
     collected_at = pd.Timestamp.now(tz="UTC").floor("us")
-    return write_table(from_flat(new_df, "options", collected_at), "options", data_dir)
+    rows = from_flat(new_df, "options", collected_at).assign(report_time_marker=report_time_marker())
+    return write_table(rows, "options", data_dir)
 
 
 # ---------------------------------------------------------------------------

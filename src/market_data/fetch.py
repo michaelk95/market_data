@@ -30,9 +30,15 @@ from pathlib import Path
 
 import pandas as pd
 import yfinance as yf
+from yfinance.exceptions import (
+    YFInvalidPeriodError,
+    YFPricesMissingError,
+    YFTzMissingError,
+)
 
 from market_data.config import cfg as _cfg
 from market_data.flat_tables import OHLCV_FLAT_COLS, from_flat, to_flat
+from market_data.market_clock import last_completed_session
 from market_data.resilience import yf_retry
 from market_data.storage import read_table, write_table, write_table_counts
 
@@ -46,9 +52,25 @@ OHLCV_COLS = OHLCV_FLAT_COLS
 DEFAULT_WRITE_BATCH_SYMBOLS: int = _cfg.get("collection.write_batch_symbols", 100)
 
 
+# yfinance logs a failed download and returns an empty frame by default, so an
+# outage looks like "no data".  Have it raise; _history sorts the two apart.
+yf.config.debug.hide_exceptions = False
+
+
 # ---------------------------------------------------------------------------
 # Internal helpers
 # ---------------------------------------------------------------------------
+
+def _history(symbol: str, **kwargs) -> pd.DataFrame:
+    """Yahoo's daily bars, or an empty frame if Yahoo has none for *symbol*.
+
+    Anything else that goes wrong (network, rate limit) raises.
+    """
+    try:
+        return yf.Ticker(symbol).history(auto_adjust=True, **kwargs)
+    except (YFPricesMissingError, YFTzMissingError, YFInvalidPeriodError):
+        return pd.DataFrame()
+
 
 def _normalize(raw: pd.DataFrame, symbol: str) -> pd.DataFrame:
     """
@@ -85,6 +107,7 @@ def _normalize(raw: pd.DataFrame, symbol: str) -> pd.DataFrame:
     # Ensure correct types
     df["date"] = pd.to_datetime(df["date"]).dt.date
     df["symbol"] = df["symbol"].astype(str)
+    df = df[df["date"] <= last_completed_session()]  # no bars of a session still open
 
     return df.reset_index(drop=True)
 
@@ -116,12 +139,12 @@ def fetch_history(symbol: str, years: int = DEFAULT_HISTORY_YEARS) -> pd.DataFra
     (e.g. delisted ticker, bad symbol).
     """
     end = date.today()
-    start = end.replace(year=end.year - years)
+    start = (pd.Timestamp(end) - pd.DateOffset(years=years)).date()  # 29 February included
 
-    raw = yf.Ticker(symbol).history(
+    raw = _history(
+        symbol,
         start=str(start),
-        end=str(end),
-        auto_adjust=True,
+        end=str(end + timedelta(days=1)),  # end is exclusive in yf
         actions=False,
     )
     return _normalize(raw, symbol)
@@ -130,9 +153,9 @@ def fetch_history(symbol: str, years: int = DEFAULT_HISTORY_YEARS) -> pd.DataFra
 @yf_retry
 def fetch_max_history(symbol: str) -> pd.DataFrame:
     """Download the maximum available OHLCV history for *symbol* using period="max"."""
-    raw = yf.Ticker(symbol).history(
+    raw = _history(
+        symbol,
         period="max",
-        auto_adjust=True,
         actions=False,
     )
     return _normalize(raw, symbol)
@@ -147,10 +170,10 @@ def fetch_incremental(symbol: str, since: date) -> pd.DataFrame:
     accidentally skip a trading day near the boundary. Duplicate rows are
     dropped by save_ticker_data().
     """
-    raw = yf.Ticker(symbol).history(
+    raw = _history(
+        symbol,
         start=str(since),
         end=str(date.today() + timedelta(days=1)),  # end is exclusive in yf
-        auto_adjust=True,
         actions=False,
     )
     return _normalize(raw, symbol)
@@ -168,10 +191,10 @@ def fetch_incremental_with_splits(
     1-for-30 reverse split).  The bars are normalized as usual, which drops
     the action columns.
     """
-    raw = yf.Ticker(symbol).history(
+    raw = _history(
+        symbol,
         start=str(since),
         end=str(date.today() + timedelta(days=1)),  # end is exclusive in yf
-        auto_adjust=True,
         actions=True,
     )
     found: list[tuple[date, float]] = []
@@ -195,10 +218,10 @@ def fetch_date_range(
     """
     if end is None:
         end = date.today()
-    raw = yf.Ticker(symbol).history(
+    raw = _history(
+        symbol,
         start=str(start),
         end=str(end + timedelta(days=1)),  # yfinance end is exclusive
-        auto_adjust=True,
         actions=False,
     )
     return _normalize(raw, symbol)
@@ -270,9 +293,11 @@ class TickerBatchWriter:
         data_dir: Path,
         table: str = "ohlcv",
         max_symbols: int | None = None,
+        replace: bool = False,
     ) -> None:
         self.data_dir = _check_data_root(data_dir, table)
         self.table = table
+        self.replace = replace  # incoming rows win over stored ones
         self.max_symbols = max_symbols or DEFAULT_WRITE_BATCH_SYMBOLS
         self._symbols: list[str] = []
         self._frames: list[pd.DataFrame] = []
@@ -287,14 +312,16 @@ class TickerBatchWriter:
         """True once *max_symbols* symbols are buffered."""
         return len(self._symbols) >= self.max_symbols
 
-    def add(self, symbol: str, new_df: pd.DataFrame) -> None:
+    def add(self, symbol: str, new_df: pd.DataFrame, source: str | None = None) -> None:
         """Conform *new_df* (flat ``OHLCV_COLS``) and buffer it under *symbol*.
 
-        Raises (and buffers nothing) if the rows cannot be conformed.
+        *source* names the provider when it isn't yfinance.  Raises (and
+        buffers nothing) if the rows cannot be conformed.
         """
         if not new_df.empty:
             collected_at = pd.Timestamp.now(tz="UTC").floor("us")
-            self._frames.append(from_flat(new_df, self.table, collected_at))
+            rows = from_flat(new_df, self.table, collected_at)
+            self._frames.append(rows.assign(source=source) if source else rows)
         self._symbols.append(symbol)
 
     def flush(self) -> dict[str, int]:
@@ -311,7 +338,10 @@ class TickerBatchWriter:
         if frames:
             try:
                 counts = write_table_counts(
-                    pd.concat(frames, ignore_index=True), self.table, self.data_dir
+                    pd.concat(frames, ignore_index=True),
+                    self.table,
+                    self.data_dir,
+                    replace=self.replace,
                 )
             except Exception as exc:
                 raise BatchWriteError(symbols, exc) from exc

@@ -9,9 +9,8 @@ the supersession date (``valid_to_date = FRED realtime_end``; ``9999-12-31``
 for the currently-active value), enabling point-in-time queries that are free
 of look-ahead bias from data revisions (e.g., GDP advance vs. final estimates).
 
-``revision_rank`` (1 = advance, 2 = second estimate, …) is stored on every row
-and kept consistent across the whole series after each incremental update via
-``_recompute_revision_ranks``.
+``revision_rank`` is 1 for the advance estimate, 2 for the second, and so on.
+A vintage is stored only if it changed the value (``clean_vintages``).
 
 Series collected by default
 ----------------------------
@@ -55,9 +54,10 @@ from pathlib import Path
 
 import pandas as pd
 
+from market_data import metrics
 from market_data.config import cfg as _cfg
 from market_data.resilience import fred_retry
-from market_data.schema import PARTITION_COLS, DataSource, ReportTimeMarker
+from market_data.schema import DEDUP_KEYS, SORT_KEYS, DataSource, ReportTimeMarker
 from market_data.storage import read_table, write_table
 
 logger = logging.getLogger(__name__)
@@ -66,7 +66,7 @@ logger = logging.getLogger(__name__)
 # Configuration
 # ---------------------------------------------------------------------------
 
-DATA_DIR = Path(_cfg.get("paths.data_dir", "data"))
+DATA_DIR = _cfg.resolve_path("paths.data_dir", "data")
 
 # Default bootstrap start date — FRED has data going back decades for most series
 DEFAULT_START: str = _cfg.get("collection.macro_start", "1990-01-01")
@@ -139,6 +139,11 @@ _EMPTY_COLS: list[str] = [
 ]
 
 _FAR_FUTURE = date(9999, 12, 31)
+
+# Daily market rates: never revised, published on the next business day. FRED
+# keeps no vintages of them, so the download date would stand in for the
+# release date and hide the whole history from a backtest.
+_NEVER_REVISED = frozenset({"T10Y2Y"})
 
 
 # ---------------------------------------------------------------------------
@@ -292,8 +297,8 @@ def fetch_series_vintages(
     Also populates:
     - ``revision_rank``: ordinal position within the revision chain for each
       observation period (1 = advance estimate, 2 = second, …).  The rank is
-      computed across the returned slice only; ``update_series`` recomputes it
-      across the full stored series after each write.
+      computed across the returned slice only; ``run`` recomputes it over the
+      whole table.
     - ``release_name``: human-readable FRED release name (static mapping for
       default series; ``None`` for others).
 
@@ -328,8 +333,7 @@ def fetch_series_vintages(
     df["value"] = df["value"].astype(float)
 
     # revision_rank: ordinal within each (series, period) group ordered by report_date.
-    # Computed over this fetch slice; _recompute_revision_ranks corrects it later for
-    # incremental runs that only cover a lookback window.
+    # Computed over this fetch slice; run() recomputes it over the whole table.
     df["revision_rank"] = (
         df.sort_values("report_date")
           .groupby("period_start_date", sort=False)
@@ -343,149 +347,58 @@ def fetch_series_vintages(
 
 
 # ---------------------------------------------------------------------------
-# Revision-rank maintenance
+# Vintage maintenance
 # ---------------------------------------------------------------------------
 
-def _macro_partition_paths(data_dir: Path) -> list[Path]:
-    """Return all existing parquet paths holding macro data.
+def clean_vintages(rows: pd.DataFrame) -> pd.DataFrame:
+    """Keep one row per real revision and recompute what depends on the others.
 
-    Handles both layouts:
+    FRED clips ``realtime_start`` to the start of the requested window, so every
+    incremental download returns each old observation once more, dated on the
+    first day of that window. Such a row repeats the value before it, and so
+    does any vintage that changed nothing: both are dropped. ``valid_to_date``
+    and ``revision_rank`` are then recomputed, because a stored row can't know
+    of the revision that came after it.
 
-    - Unpartitioned (current):   ``data/macro/data.parquet``
-    - Year-partitioned (future): ``data/macro/year=YYYY/data.parquet``
+    Args:
+        rows: Rows of any number of series.
 
-    Layout is determined from ``PARTITION_COLS["macro"]`` so this stays in
-    sync if the macro table is ever partitioned alongside ``ohlcv`` et al.
+    Returns:
+        The rows to keep, sorted by series, observation and report date.
     """
-    table_dir = data_dir / "macro"
-    if not table_dir.exists():
-        return []
-
-    if PARTITION_COLS.get("macro"):
-        return [
-            entry / "data.parquet"
-            for entry in sorted(table_dir.iterdir())
-            if entry.is_dir()
-            and entry.name.startswith("year=")
-            and (entry / "data.parquet").exists()
-        ]
-
-    single = table_dir / "data.parquet"
-    return [single] if single.exists() else []
-
-
-def _recompute_revision_ranks(series_id: str, data_dir: Path) -> None:
-    """Recompute ``revision_rank`` for *series_id* across the entire stored dataset.
-
-    Called after ``write_table`` to ensure ranks are correct even when
-    incremental fetches (which only cover a lookback window) add new vintages
-    to observations that already exist in storage.
-
-    Works for both the unpartitioned macro layout (single ``data.parquet``) and
-    a year-partitioned layout; partition files are discovered via
-    ``_macro_partition_paths`` rather than hardcoded.  Each affected partition
-    file is rewritten atomically (tmp + rename).
-    """
-    paths = _macro_partition_paths(data_dir)
-    if not paths:
-        return
-
-    # Load every partition once; collect this series' rows across all of them
-    # so ranks can be recomputed globally.
-    frames: dict[Path, pd.DataFrame] = {p: pd.read_parquet(p) for p in paths}
-    series_slices = [
-        part.loc[part["series_id"] == series_id]
-        for part in frames.values()
-        if "series_id" in part.columns and (part["series_id"] == series_id).any()
+    period = ["series_id", "period_start_date"]
+    rows = rows.copy()
+    market = rows["series_id"].isin(_NEVER_REVISED)
+    if market.any():
+        observed = pd.to_datetime(rows.loc[market, "period_start_date"])
+        rows.loc[market, "report_date"] = (observed + pd.offsets.BDay(1)).dt.date
+    rows = rows.sort_values([*period, "report_date"], ignore_index=True)
+    repeats = rows["value"] == rows.groupby(period)["value"].shift()
+    rows = rows[~repeats].reset_index(drop=True)
+    grouped = rows.groupby(period)
+    following = grouped["report_date"].shift(-1)
+    rows["valid_to_date"] = [
+        day - timedelta(days=1) if pd.notna(day) else _FAR_FUTURE for day in following
     ]
-    if not series_slices:
-        return
-
-    combined = (
-        pd.concat(series_slices, ignore_index=True)
-        .sort_values(["period_start_date", "report_date"])
-    )
-    combined["revision_rank"] = (
-        combined.groupby("period_start_date", sort=False).cumcount() + 1
-    )
-
-    # Join key includes series_id so the rank map cannot collide with rows
-    # from other series that happen to share a (period, report) pair.
-    rank_map = combined[
-        ["series_id", "period_start_date", "report_date", "revision_rank"]
-    ].rename(columns={"revision_rank": "_new_rank"})
-
-    for path, part in frames.items():
-        if "series_id" not in part.columns or not (part["series_id"] == series_id).any():
-            continue
-
-        merged = part.merge(
-            rank_map,
-            on=["series_id", "period_start_date", "report_date"],
-            how="left",
-        )
-        updated_mask = merged["_new_rank"].notna()
-        merged.loc[updated_mask, "revision_rank"] = (
-            merged.loc[updated_mask, "_new_rank"].astype(part["revision_rank"].dtype)
-        )
-        merged = merged.drop(columns=["_new_rank"])
-
-        tmp = path.with_name(path.stem + ".tmp.parquet")
-        merged.to_parquet(tmp, index=False)
-        tmp.replace(path)
+    rows["revision_rank"] = (grouped.cumcount() + 1).astype("int32")
+    return rows
 
 
-# ---------------------------------------------------------------------------
-# Revision detection
-# ---------------------------------------------------------------------------
-
-def _detect_revisions(
-    series_id: str,
-    existing: pd.DataFrame,
-    new_df: pd.DataFrame,
-) -> int:
-    """Detect new vintages that revise an already-seen observation period.
-
-    Logs one INFO line per revision and returns the total count.  A "revision"
-    is a row whose ``(period_start_date, report_date)`` key is not in *existing*
-    but whose ``period_start_date`` IS — meaning the observation was already
-    released and this is a subsequent estimate.
-
-    Parameters
-    ----------
-    series_id:
-        FRED series ID (used in log messages only).
-    existing:
-        Rows already in storage for this series (may be empty).
-    new_df:
-        Rows returned from the current fetch.
-    """
-    if existing.empty or new_df.empty:
+def _clean_table(data_dir: Path) -> int:
+    """Run ``clean_vintages`` on the stored table; return the number of rows dropped."""
+    path = data_dir / "macro" / "data.parquet"
+    if not path.exists():
         return 0
-
-    existing_keys = set(
-        zip(
-            pd.to_datetime(existing["period_start_date"]).dt.date,
-            pd.to_datetime(existing["report_date"]).dt.date,
-        )
-    )
-    existing_periods = set(pd.to_datetime(existing["period_start_date"]).dt.date)
-
-    count = 0
-    for _, row in new_df.iterrows():
-        period = pd.Timestamp(row["period_start_date"]).date()
-        report = pd.Timestamp(row["report_date"]).date()
-        if (period, report) not in existing_keys and period in existing_periods:
-            logger.info(
-                "[macro] Revision detected: %s period=%s new_value=%.4f (report_date=%s)",
-                series_id,
-                period,
-                float(row["value"]),
-                report,
-            )
-            count += 1
-
-    return count
+    stored = pd.read_parquet(path)
+    cleaned = clean_vintages(stored)
+    cleaned = cleaned.sort_values(SORT_KEYS["macro"], ignore_index=True)
+    checked = ["series_id", "period_start_date", "report_date", "valid_to_date"]
+    if cleaned[checked].equals(stored[checked]):
+        return 0
+    tmp = path.with_name("data.tmp.parquet")
+    cleaned.to_parquet(tmp, index=False)
+    tmp.replace(path)
+    return len(stored) - len(cleaned)
 
 
 # ---------------------------------------------------------------------------
@@ -521,15 +434,14 @@ def update_series(series_id: str, api_key: str, start: str, data_dir: Path) -> i
         logger.info("%s  no data  (%s)", series_id, action)
         return 0
 
-    n_revisions = _detect_revisions(series_id, existing, df)
-    added = write_table(df, "macro", data_dir)
-    if added > 0:
-        _recompute_revision_ranks(series_id, data_dir)
+    # Only what the stored rows don't say already (see clean_vintages).
+    both = pd.concat([existing, df]) if not existing.empty else df
+    kept = clean_vintages(both.drop_duplicates(DEDUP_KEYS["macro"]))
+    known = set(zip(existing["period_start_date"], existing["report_date"]))
+    new = kept[[key not in known for key in zip(kept["period_start_date"], kept["report_date"])]]
+    added = write_table(new, "macro", data_dir)
 
-    logger.info(
-        "%s  +%d rows  %d revisions  (%s)",
-        series_id, added, n_revisions, action,
-    )
+    logger.info("%s  +%d rows  (%s)", series_id, added, action)
     return added
 
 
@@ -549,14 +461,22 @@ def run(
     logger.info("market_data macro  —  %s", today)
     logger.info("Series: %s", ", ".join(targets))
 
-    total_added = 0
+    total_added = failed = 0
     for series_id in targets:
         try:
             added = update_series(series_id, api_key=api_key, start=start, data_dir=data_dir)
             total_added += added
-        except Exception:
+            metrics.record_symbol_result(series_id, success=True, rows_written=added)
+        except Exception as exc:
+            failed += 1
             logger.exception("%s  ERROR", series_id)
+            metrics.record_symbol_result(series_id, success=False, reason=str(exc))
 
+    if dropped := _clean_table(data_dir):
+        logger.info("macro: dropped %d rows that repeated the value before them", dropped)
+
+    if failed == len(targets):
+        raise RuntimeError("every FRED series failed")
     logger.info("macro done: %d new rows across %d series", total_added, len(targets))
 
 

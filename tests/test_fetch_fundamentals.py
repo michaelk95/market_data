@@ -37,7 +37,7 @@ _FULL_INFO = {
 
 class TestFetchFundamentals:
     @patch("market_data.fetch_fundamentals.edgar.get_latest_filing_date", return_value=_EDGAR_DATE)
-    @patch("market_data.fetch_fundamentals._fetch_ticker_info", return_value=_FULL_INFO)
+    @patch("market_data.fetch_fundamentals.get_info", return_value=_FULL_INFO)
     def test_returns_dict_with_all_bitemporal_fields(self, _mock_info, _mock_edgar):
         record = fetch_fundamentals("AAPL", today=_TODAY)
         assert record is not None
@@ -45,7 +45,7 @@ class TestFetchFundamentals:
         validate_bitemporal_columns(df)  # raises if any field missing
 
     @patch("market_data.fetch_fundamentals.edgar.get_latest_filing_date", return_value=_EDGAR_DATE)
-    @patch("market_data.fetch_fundamentals._fetch_ticker_info", return_value=_FULL_INFO)
+    @patch("market_data.fetch_fundamentals.get_info", return_value=_FULL_INFO)
     def test_report_date_is_collection_date_not_filing_date(self, _mock_info, _mock_edgar):
         # The .info values (market cap, P/E, ...) are a snapshot taken today, so
         # they must not be visible before today even though the last 10-K/10-Q
@@ -57,14 +57,14 @@ class TestFetchFundamentals:
         assert record["report_date_known"] is True
 
     @patch("market_data.fetch_fundamentals.edgar.get_latest_filing_date", return_value=_EDGAR_DATE)
-    @patch("market_data.fetch_fundamentals._fetch_ticker_info", return_value=_FULL_INFO)
+    @patch("market_data.fetch_fundamentals.get_info", return_value=_FULL_INFO)
     def test_edgar_date_stored_as_last_filing_date(self, _mock_info, _mock_edgar):
         record = fetch_fundamentals("AAPL", today=_TODAY)
         assert record["last_filing_date"] == _EDGAR_DATE
         _mock_edgar.assert_called_once_with("AAPL", before=_TODAY)
 
     @patch("market_data.fetch_fundamentals.edgar.get_latest_filing_date", return_value=None)
-    @patch("market_data.fetch_fundamentals._fetch_ticker_info", return_value=_FULL_INFO)
+    @patch("market_data.fetch_fundamentals.get_info", return_value=_FULL_INFO)
     def test_no_edgar_date_leaves_last_filing_date_empty(self, _mock_info, _mock_edgar):
         record = fetch_fundamentals("AAPL", today=_TODAY)
         assert record["report_date"] == _TODAY
@@ -73,31 +73,31 @@ class TestFetchFundamentals:
         assert record["report_date_known"] is True
 
     @patch("market_data.fetch_fundamentals.edgar.get_latest_filing_date", return_value=None)
-    @patch("market_data.fetch_fundamentals._fetch_ticker_info", return_value={"marketCap": 0})
+    @patch("market_data.fetch_fundamentals.get_info", return_value={"marketCap": 0})
     def test_returns_none_when_no_market_cap(self, _mock_info, _mock_edgar):
         record = fetch_fundamentals("XLF", today=_TODAY)
         assert record is None
 
     @patch("market_data.fetch_fundamentals.edgar.get_latest_filing_date", return_value=None)
-    @patch("market_data.fetch_fundamentals._fetch_ticker_info", return_value={})
+    @patch("market_data.fetch_fundamentals.get_info", return_value={})
     def test_returns_none_for_empty_info(self, _mock_info, _mock_edgar):
         record = fetch_fundamentals("DELISTED", today=_TODAY)
         assert record is None
 
     @patch("market_data.fetch_fundamentals.edgar.get_latest_filing_date", return_value=_EDGAR_DATE)
-    @patch("market_data.fetch_fundamentals._fetch_ticker_info", return_value=_FULL_INFO)
+    @patch("market_data.fetch_fundamentals.get_info", return_value=_FULL_INFO)
     def test_source_is_yfinance(self, _mock_info, _mock_edgar):
         record = fetch_fundamentals("AAPL", today=_TODAY)
         assert record["source"] == "yfinance"
 
     @patch("market_data.fetch_fundamentals.edgar.get_latest_filing_date", return_value=_EDGAR_DATE)
-    @patch("market_data.fetch_fundamentals._fetch_ticker_info", return_value=_FULL_INFO)
+    @patch("market_data.fetch_fundamentals.get_info", return_value=_FULL_INFO)
     def test_report_time_marker_is_post_market(self, _mock_info, _mock_edgar):
         record = fetch_fundamentals("AAPL", today=_TODAY)
         assert record["report_time_marker"] == "post-market"
 
     @patch("market_data.fetch_fundamentals.edgar.get_latest_filing_date", return_value=_EDGAR_DATE)
-    @patch("market_data.fetch_fundamentals._fetch_ticker_info", return_value=_FULL_INFO)
+    @patch("market_data.fetch_fundamentals.get_info", return_value=_FULL_INFO)
     def test_collected_at_is_utc_timestamp(self, _mock_info, _mock_edgar):
         record = fetch_fundamentals("AAPL", today=_TODAY)
         ts = record["collected_at"]
@@ -107,7 +107,7 @@ class TestFetchFundamentals:
 
     @patch("market_data.fetch_fundamentals.edgar.get_latest_filing_date", return_value=_EDGAR_DATE)
     @patch(
-        "market_data.fetch_fundamentals._fetch_ticker_info",
+        "market_data.fetch_fundamentals.get_info",
         return_value={**_FULL_INFO, "trailingPE": None, "forwardPE": None},
     )
     def test_missing_optional_fields_stored_as_none(self, _mock_info, _mock_edgar):
@@ -123,7 +123,7 @@ class TestFetchFundamentals:
 class TestRun:
     @patch("market_data.fetch_fundamentals.time.sleep")
     @patch("market_data.fetch_fundamentals.edgar.get_latest_filing_date", return_value=_EDGAR_DATE)
-    @patch("market_data.fetch_fundamentals._fetch_ticker_info", return_value=_FULL_INFO)
+    @patch("market_data.fetch_fundamentals.get_info", return_value=_FULL_INFO)
     def test_run_writes_to_fundamentals_table(self, _mock_info, _mock_edgar, _mock_sleep, tmp_path):
         saved = run(["AAPL"], data_dir=tmp_path)
         assert saved == 1
@@ -131,7 +131,7 @@ class TestRun:
 
     @patch("market_data.fetch_fundamentals.time.sleep")
     @patch("market_data.fetch_fundamentals.edgar.get_latest_filing_date", return_value=_EDGAR_DATE)
-    @patch("market_data.fetch_fundamentals._fetch_ticker_info", return_value=_FULL_INFO)
+    @patch("market_data.fetch_fundamentals.get_info", return_value=_FULL_INFO)
     def test_run_idempotent(self, _mock_info, _mock_edgar, _mock_sleep, tmp_path):
         run(["AAPL"], data_dir=tmp_path)
         saved = run(["AAPL"], data_dir=tmp_path)
@@ -139,7 +139,7 @@ class TestRun:
 
     @patch("market_data.fetch_fundamentals.time.sleep")
     @patch("market_data.fetch_fundamentals.edgar.get_latest_filing_date", return_value=None)
-    @patch("market_data.fetch_fundamentals._fetch_ticker_info", return_value={})
+    @patch("market_data.fetch_fundamentals.get_info", return_value={})
     def test_run_skips_no_data_tickers(self, _mock_info, _mock_edgar, _mock_sleep, tmp_path):
         saved = run(["XLF"], data_dir=tmp_path)
         assert saved == 0
@@ -147,7 +147,7 @@ class TestRun:
 
     @patch("market_data.fetch_fundamentals.time.sleep")
     @patch("market_data.fetch_fundamentals.edgar.get_latest_filing_date", return_value=_EDGAR_DATE)
-    @patch("market_data.fetch_fundamentals._fetch_ticker_info", side_effect=RuntimeError("network error"))
+    @patch("market_data.fetch_fundamentals.get_info", side_effect=RuntimeError("network error"))
     def test_run_continues_after_per_ticker_error(self, _mock_info, _mock_edgar, _mock_sleep, tmp_path):
         # Should not raise; just returns 0 (failed silently)
         saved = run(["AAPL"], data_dir=tmp_path)
@@ -155,14 +155,14 @@ class TestRun:
 
     @patch("market_data.fetch_fundamentals.time.sleep")
     @patch("market_data.fetch_fundamentals.edgar.get_latest_filing_date", return_value=_EDGAR_DATE)
-    @patch("market_data.fetch_fundamentals._fetch_ticker_info", return_value=_FULL_INFO)
+    @patch("market_data.fetch_fundamentals.get_info", return_value=_FULL_INFO)
     def test_run_returns_int(self, _mock_info, _mock_edgar, _mock_sleep, tmp_path):
         result = run(["AAPL"], data_dir=tmp_path)
         assert isinstance(result, int)
 
     @patch("market_data.fetch_fundamentals.time.sleep")
     @patch("market_data.fetch_fundamentals.edgar.get_latest_filing_date", return_value=_EDGAR_DATE)
-    @patch("market_data.fetch_fundamentals._fetch_ticker_info", return_value=_FULL_INFO)
+    @patch("market_data.fetch_fundamentals.get_info", return_value=_FULL_INFO)
     def test_run_uses_year_partitioned_layout(self, _mock_info, _mock_edgar, _mock_sleep, tmp_path):
         run(["AAPL"], data_dir=tmp_path)
         year = date.today().year
@@ -170,7 +170,7 @@ class TestRun:
 
     @patch("market_data.fetch_fundamentals.time.sleep")
     @patch("market_data.fetch_fundamentals.edgar.get_latest_filing_date", return_value=_EDGAR_DATE)
-    @patch("market_data.fetch_fundamentals._fetch_ticker_info", return_value=_FULL_INFO)
+    @patch("market_data.fetch_fundamentals.get_info", return_value=_FULL_INFO)
     def test_snapshots_on_different_days_with_same_filing_both_persist(
         self, _mock_info, _mock_edgar, _mock_sleep, tmp_path
     ):

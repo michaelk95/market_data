@@ -91,11 +91,11 @@ class TestCollectionConfig:
 
     def test_ticker_refresh_days_value(self):
         from market_data.config import cfg
-        assert cfg.get("collection.ticker_refresh_days") == 90
+        assert cfg.get("collection.ticker_refresh_days") == 7
 
     def test_fundamentals_refresh_days_value(self):
         from market_data.config import cfg
-        assert cfg.get("collection.fundamentals_refresh_days") == 30
+        assert cfg.get("collection.fundamentals_refresh_days") == 7
 
     def test_macro_start_is_string(self):
         from market_data.config import cfg
@@ -112,9 +112,9 @@ class TestHealthConfig:
         assert cfg.get("health.freshness_days") is not None
 
     @pytest.mark.parametrize("data_type,expected", [
-        ("ohlcv", 2),
+        ("ohlcv", 5),
         ("options", 14),
-        ("fundamentals", 35),
+        ("fundamentals", 14),
         ("macro", 7),
     ])
     def test_freshness_value(self, data_type, expected):
@@ -259,9 +259,9 @@ class TestModuleConstants:
 
     def test_health_freshness_windows(self):
         from market_data.health import FRESHNESS_WINDOWS
-        assert FRESHNESS_WINDOWS["ohlcv"] == 2
+        assert FRESHNESS_WINDOWS["ohlcv"] == 5
         assert FRESHNESS_WINDOWS["options"] == 14
-        assert FRESHNESS_WINDOWS["fundamentals"] == 35
+        assert FRESHNESS_WINDOWS["fundamentals"] == 14
         assert FRESHNESS_WINDOWS["macro"] == 7
 
     def test_fetch_history_years(self):
@@ -277,8 +277,8 @@ class TestModuleConstants:
             FUNDAMENTALS_REFRESH_DAYS,
             TICKER_REFRESH_DAYS,
         )
-        assert TICKER_REFRESH_DAYS == 90
-        assert FUNDAMENTALS_REFRESH_DAYS == 30
+        assert TICKER_REFRESH_DAYS == 7
+        assert FUNDAMENTALS_REFRESH_DAYS == 7
 
     def test_orchestrator_options_defaults(self):
         from market_data.orchestrator import (

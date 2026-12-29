@@ -1,16 +1,22 @@
 # market_data
 
-Market data collector for the `paper_trading` backtest engine.
+Collects daily market data into parquet files. It feeds
+[smelt](https://github.com/michaelk95/smelt), which trains and backtests models
+on it, and the `paper_trading` backtest engine.
 
-Collects and stores six categories of data:
+**Upgrading from a version before 0.15?** Run `market-data-repair` once, see
+[Repairing an older store](#repairing-an-older-store).
+
+It collects:
 
 | Category | Source | Cadence | Storage |
 |----------|--------|---------|---------|
 | Equity OHLCV (SP500 + Russell 2000) | yfinance | Daily | `data/ohlcv/year=YYYY/data.parquet` |
 | Market indices & rates (VIX, Treasury yields, Fed Funds futures) | yfinance | Daily | `data/indices/data.parquet` |
 | Macro series (CPI, GDP, unemployment, etc.) | FRED API | Daily/Monthly/Quarterly | `data/macro/data.parquet` |
-| Per-ticker fundamentals (market cap, P/E, EPS, etc.) | yfinance | Monthly | `data/fundamentals/year=YYYY/data.parquet` |
+| Per-ticker fundamentals (market cap, P/E, EPS, etc.) | yfinance | Weekly | `data/fundamentals/year=YYYY/data.parquet` |
 | Analyst estimates (price targets, recommendation) | yfinance | Daily | `data/analyst_estimates/year=YYYY/data.parquet` |
+| S&P 500 membership by date | [fja05680/sp500](https://github.com/fja05680/sp500) | Weekly | `data/constituent_history.parquet` |
 | Options chains / IV (SP500 + sector/broad ETFs) | yfinance | Daily (batched ~10-day cycle) | `data/options/year=YYYY/data.parquet` |
 
 Every table is written by `storage.write_table` in the bitemporal layout from
@@ -40,11 +46,12 @@ virtual environment:
 | `market-data-fetch-fundamentals` | Snapshot per-ticker fundamentals for all onboarded tickers (market cap, P/E, EPS, etc.) |
 | `market-data-fetch-analyst-estimates` | Snapshot analyst price targets and recommendation for all onboarded equities |
 | `market-data-fetch-options` | Run the next batch of option chain snapshots (IV, bid/ask, open interest) |
-| `market-data-fetch-constituent-history` | Download historical S&P 500 constituent membership (1996–present) to `data/constituent_history.parquet` |
-| `market-data-backfill-constituents` | Backfill OHLCV data for delisted S&P 500 tickers to mitigate survivorship bias |
-| `market-data-extend-history` | Extend OHLCV history for onboarded tickers back to the earliest available date (targets 1990) |
+| `market-data-fetch-constituent-history` | Download S&P 500 membership since 1996 |
+| `market-data-backfill-constituents` | Fetch prices of former S&P 500 members, against survivorship bias |
+| `market-data-refresh-history` | Download every stored ticker's full history again and replace it |
+| `market-data-repair` | One-off repair of a store collected before 0.15 |
 | `market-data-health` | Check how recently each data directory was updated |
-| `market-data-agent` | Read logs, check data freshness and file GitHub issues for confirmed problems (uses the Anthropic API) |
+| `market-data-agent` | Read logs, check data freshness and file GitHub issues for confirmed problems (needs `pip install -e ".[agent]"`) |
 
 Each command accepts `--help` for full usage details.
 
@@ -81,9 +88,7 @@ market value largest-first.
 market-data-fetch-tickers
 ```
 
-Re-run this periodically to pick up index additions. New tickers will
-automatically be queued for historical backfill the next time the
-orchestrator runs.
+The orchestrator repeats this every week, so index changes are picked up.
 
 ### 4. Run the orchestrator
 
@@ -92,18 +97,21 @@ in a single run. On each execution it:
 
 1. **Onboards** the next N tickers (by market cap) that haven't been fetched yet,
    pulling 10 years of history each.
-2. **Updates** all already-onboarded tickers with any new trading days since the
-   last run.
+2. **Updates** the others up to the last finished trading session, each from its
+   own last stored day, so a missed night leaves no gap. If a split or dividend
+   has made Yahoo restate a ticker's history, all of it is downloaded again
+   ([ADR 0003](docs/decisions/0003-keep-ohlcv-on-one-adjustment-basis.md)).
 
+A step that fails is logged and the others still run; the exit code is then 1.
 Progress is saved to `state.json` so runs are safe to interrupt and resume.
 
 ```bash
 market-data-run                                          # onboard + update OHLCV only
 market-data-run --indices                                # also update indices & rates
 market-data-run --macro                                  # also update FRED macro series
-market-data-run --fundamentals                           # also snapshot fundamentals (monthly)
+market-data-run --fundamentals                           # also snapshot fundamentals (weekly)
 market-data-run --analyst-estimates                      # also snapshot analyst estimates
-market-data-run --indices --macro --fundamentals --options --merge # full run (recommended daily)
+market-data-run --indices --macro --fundamentals --analyst-estimates --options --backfill --merge  # everything
 market-data-run --batch-size 25                          # onboard fewer new tickers per day
 market-data-run --batch-size 0                           # skip onboarding; updates only
 market-data-run --no-update                              # skip updates; onboard only
@@ -121,42 +129,32 @@ market-data-fetch-macro                 # FRED series back to 1990-01-01
 market-data-fetch-fundamentals          # current snapshot for all onboarded tickers
 ```
 
-### 6. Mitigate survivorship bias (one-time)
+### 6. Former index members
 
-By default, the pipeline only tracks tickers in the **current** Russell 2000
-and S&P 500 constituents. This introduces survivorship bias: companies that
-were delisted, acquired, or removed from an index are invisible in the dataset,
-making historical backtests appear more profitable than they would have been
-in practice.
+`tickers.csv` holds today's S&P 500 and Russell 2000 members. A backtest on
+those alone is survivorship-biased: every company that failed, shrank or was
+bought is missing. For the S&P 500 that is fixed by two files:
 
-To reduce this bias, run the following two commands once after initial setup:
+- `constituent_history.parquet` says who was a member when, and under which
+  symbol the prices are stored (`constituents.load_constituents`). The
+  orchestrator refreshes it weekly.
+- The backfill fetches the prices of former members. `--backfill` does 50 a
+  night; to do all of them now:
 
 ```bash
-# Step 1 — download S&P 500 constituent history (1996–present, ~1,200 tickers)
 market-data-fetch-constituent-history
-
-# Step 2 — backfill OHLCV for the ~743 delisted tickers
-# (runs in batches of 50; safe to interrupt and resume)
-market-data-backfill-constituents --batch-size 50
-market-data-backfill-constituents --batch-size 50  # re-run until "Nothing to backfill"
+market-data-backfill-constituents --dry-run        # list them
+market-data-backfill-constituents --batch-size 0   # fetch all
 ```
 
-Use `--dry-run` to preview the scope before committing:
+**Yahoo drops most companies once they stop trading**, so those that were bought
+or went bankrupt stay missing unless you add a free [Tiingo](https://www.tiingo.com)
+key to `.env` as `TIINGO_API_KEY`. Tiingo is then asked for whatever Yahoo lacks,
+slowly: the free plan allows 50 requests an hour and 500 symbols a month. What
+could not be found is listed in `state.json` under `backfill_no_data`.
 
-```bash
-market-data-backfill-constituents --dry-run
-```
-
-**What this does:** `constituent_history.parquet` records every ticker's
-S&P 500 membership span (`date_added` → `date_removed`). For each delisted
-ticker with no rows in the `ohlcv` table, the backfill fetches that exact date range
-from yfinance and writes it to the `ohlcv` table the same way as the
-regular pipeline. Progress (completed and failed tickers) is written to
-`state.json` after each ticker so the run is safely resumable.
-
-**Limitation:** yfinance has incomplete coverage for some older or
-bankruptcy-reorganised tickers. Those are recorded in `state.json` under
-`backfill_failures` and can be reviewed after the run.
+There is no free source of Russell 2000 membership history, so that part of the
+store stays biased.
 
 ### 7. Merge into a single file
 
@@ -171,27 +169,38 @@ this automatically at the end of each run.
 
 ### 8. Schedule daily runs
 
-`run_and_sleep.bat` activates the virtual environment, runs the full pipeline,
-logs output to `logs/runner.log`, and hibernates the PC. Point Windows Task
-Scheduler at it:
+`run_and_sleep.bat` runs the full pipeline, logs to `logs/runner.log` and
+hibernates the PC (unless it is after 6 in the morning, when a missed night is
+being made up for). Schedule it once, in PowerShell:
 
-```
-Program:   C:\Windows\System32\cmd.exe
-Arguments: /c D:\market_data\run_and_sleep.bat
-Start in:  D:\market_data
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install_task.ps1 -At 04:00
 ```
 
-The batch file runs:
-```
-market-data-run --indices --macro --fundamentals --options --merge
+This wakes the PC every night at 04:00. If you scheduled the batch file by hand
+before, delete that task in Task Scheduler, or it runs twice. The time should be
+after 17:00 New York time, when the day's bars are final; earlier, the run
+collects the day before.
+
+---
+
+## Repairing an older store
+
+Before 0.15, histories were pieced together from downloads made at different
+times. Yahoo restates old prices after every split and dividend, so there is a
+fake return at each seam. Some days are missing or hold a price from the middle
+of the session, and the macro table repeats most of its rows. One command fixes
+all of it:
+
+```bash
+market-data-repair
 ```
 
-`--fundamentals` is self-throttling — it auto-skips if a snapshot was taken
-less than 30 days ago, so it's safe to include in every daily run.
-
-`--options` processes the next 50 tickers in the current cycle (ETFs first,
-then SP500). After all ~500 tickers are covered (~10 days), the cycle resets
-automatically.
+It backs up what it changes (`data/ohlcv_backup_<date>`, `data/backup_<date>`),
+downloads every ticker's full history again, fetches former S&P 500 members and
+cleans up the macro table. Allow a few hours for 2,500 tickers, and don't let the
+nightly run start meanwhile. If it stops, run it again and it continues. Delete the
+backups once you are happy with the result.
 
 ---
 
@@ -205,7 +214,7 @@ automatically.
 | `open` | float | |
 | `high` | float | |
 | `low` | float | |
-| `close` | float | Adjusted close |
+| `close` | float | All prices are adjusted for splits and dividends |
 | `volume` | float | |
 | *bitemporal columns* | | `period_start_date` is the trading day; `report_time_marker` is `post-market` |
 
@@ -252,7 +261,7 @@ Filter on `report_date <= as_of` for point-in-time (look-ahead-free) queries.
 
 ### Macro series — `data/macro/data.parquet`
 
-One file for all series. Every FRED vintage is kept, so revisions can be
+One file for all series. Every revision is kept, so they can be
 replayed point-in-time (`storage.read_macro_as_of`,
 `storage.read_macro_revisions`).
 
@@ -297,7 +306,7 @@ Daily snapshots for SP500 tickers and ETFs. Each row is one option contract obse
 | `open_interest` | Total open contracts |
 | `implied_vol` | Implied volatility (annualised decimal, e.g. 0.25 = 25%) |
 | `in_the_money` | `True` if the contract is currently ITM |
-| *bitemporal columns* | `period_start_date` is the snapshot date; `report_time_marker` is `pre-market` |
+| *bitemporal columns* | `period_start_date` is the snapshot date; `report_time_marker` says when in the day it was taken |
 
 Covers the nearest 4 expiration dates per ticker. Data source is yfinance
 (unofficial scraper) — suitable for research and forecasting, not production trading.
@@ -305,7 +314,7 @@ Greek values (delta, gamma, etc.) are not available from this source.
 
 ### Fundamentals — `data/fundamentals/year=YYYY/data.parquet`
 
-One row per ticker per monthly snapshot, partitioned by the year of the
+One row per ticker per weekly snapshot, partitioned by the year of the
 snapshot date.
 
 | Column | Description |

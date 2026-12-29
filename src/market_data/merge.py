@@ -21,17 +21,18 @@ import argparse
 import logging
 from pathlib import Path
 
+from market_data.config import cfg as _cfg
 from market_data.fetch import OHLCV_COLS
 from market_data.storage import read_table
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_DATA_DIR = Path("data")
-DEFAULT_OUT = Path("data") / "merged.parquet"
+DEFAULT_DATA_DIR = _cfg.resolve_path("paths.data_dir", "data")
 
 
-def run(data_dir: Path = DEFAULT_DATA_DIR, out: Path = DEFAULT_OUT) -> None:
-    """Write *out* from the ``ohlcv`` table under the data root *data_dir*."""
+def run(data_dir: Path = DEFAULT_DATA_DIR, out: Path | None = None) -> None:
+    """Write *out* (default ``<data_dir>/merged.parquet``) from the ``ohlcv`` table."""
+    out = out or Path(data_dir) / "merged.parquet"
     df = read_table(
         "ohlcv",
         Path(data_dir),
@@ -83,8 +84,8 @@ def main() -> None:
     parser.add_argument(
         "--out",
         type=Path,
-        default=DEFAULT_OUT,
-        help=f"Output path for the merged file (default: {DEFAULT_OUT})",
+        default=None,
+        help="Output path for the merged file (default: merged.parquet in the data root)",
     )
     args = parser.parse_args()
     run(data_dir=args.data_dir, out=args.out)

@@ -29,7 +29,8 @@ inside the pipeline ``state`` dict (which is persisted to ``state.json``):
   quarantined_symbols(state)             — sorted list of quarantined symbols
 
 The quarantine threshold defaults to 5 and is configurable via
-``resilience.quarantine_threshold`` in ``config.yaml``.
+``resilience.quarantine_threshold`` in ``config.yaml``.  A quarantined symbol is
+tried again ``resilience.quarantine_retry_days`` after its last failure.
 """
 
 from __future__ import annotations
@@ -39,6 +40,8 @@ from collections.abc import Callable
 from typing import TypeVar
 
 import requests
+from curl_cffi.requests import exceptions as _cffi
+from yfinance.exceptions import YFRateLimitError
 
 logger = logging.getLogger(__name__)
 
@@ -52,11 +55,15 @@ F = TypeVar("F", bound=Callable)
 TRANSIENT_HTTP_CODES: frozenset[int] = frozenset({429, 500, 502, 503, 504})
 
 
+# yfinance makes its requests with curl_cffi, whose exceptions are not requests'.
+_YF_TRANSIENT = (YFRateLimitError, _cffi.Timeout, _cffi.ConnectionError)
+
+
 def _is_transient(exc: BaseException) -> bool:
     """Return True if *exc* is a transient, retryable network failure."""
-    if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+    if isinstance(exc, (requests.Timeout, requests.ConnectionError, *_YF_TRANSIENT)):
         return True
-    if isinstance(exc, requests.HTTPError):
+    if isinstance(exc, (requests.HTTPError, _cffi.HTTPError)):
         code = exc.response.status_code if exc.response is not None else None
         return code in TRANSIENT_HTTP_CODES
     # Walk the exception chain — yfinance and fredapi wrap requests errors
@@ -167,18 +174,20 @@ def _quarantine_threshold(state: dict | None = None) -> int:
 
 
 def is_quarantined(state: dict, symbol: str) -> bool:
-    """Return True if *symbol* has reached or exceeded the quarantine threshold."""
+    """Return True if *symbol* failed too often and its next retry isn't due."""
+    from datetime import date
+
+    from market_data.config import cfg as _cfg
+
     entry = _failures(state).get(symbol)
-    if entry is None:
+    if entry is None or entry.get("count", 0) < _quarantine_threshold(state):
         return False
-    return entry.get("count", 0) >= _quarantine_threshold(state)
+    if not entry.get("last_failure"):
+        return True
+    waited = (date.today() - date.fromisoformat(entry["last_failure"])).days
+    return waited < _cfg.get("resilience.quarantine_retry_days", 30)
 
 
 def quarantined_symbols(state: dict) -> list[str]:
     """Return a sorted list of all currently quarantined symbols."""
-    threshold = _quarantine_threshold(state)
-    return sorted(
-        sym
-        for sym, entry in _failures(state).items()
-        if entry.get("count", 0) >= threshold
-    )
+    return sorted(symbol for symbol in _failures(state) if is_quarantined(state, symbol))

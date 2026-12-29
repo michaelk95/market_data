@@ -4,12 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "market_data"
-version = "0.14.0"
+version = "0.15.0"
 description = "Market data collector for the paper_trading backtest engine."
 requires-python = ">=3.10"
 license = { text = "MIT" }
 dependencies = [
-  "yfinance>=0.2",
+  "yfinance>=1.0",
   "pandas>=2.0",
   "pyarrow>=14.0",
   "requests>=2.31",
@@ -17,7 +17,6 @@ dependencies = [
   "python-dotenv>=1.0",
   "pyyaml>=6.0",
   "tenacity>=8.2",
-  "anthropic>=0.50",
 ]
 
 [project.scripts]
@@ -31,11 +30,13 @@ market-data-fetch-analyst-estimates = "market_data.fetch_analyst_estimates:main"
 market-data-fetch-options       = "market_data.fetch_options:main"
 market-data-fetch-constituent-history = "market_data.fetch_constituent_history:main"
 market-data-backfill-constituents     = "market_data.fetch_backfill:main"
-market-data-extend-history            = "market_data.fetch_extend_history:main"
+market-data-refresh-history           = "market_data.refresh_history:main"
+market-data-repair              = "market_data.repair:main"
 market-data-health              = "market_data.health:main"
 market-data-agent               = "market_data.agent:main"
 
 [project.optional-dependencies]
+agent = ["anthropic>=0.50"]  # only for market-data-agent
 dev = [
   "pytest>=8.0",
   "pytest-mock>=3.14",

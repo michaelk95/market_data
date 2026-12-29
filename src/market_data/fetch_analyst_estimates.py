@@ -40,12 +40,12 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 import pandas as pd
-import yfinance as yf
 
+from market_data import metrics
 from market_data.config import cfg as _cfg
-from market_data.resilience import yf_retry
 from market_data.schema import DataSource, ReportTimeMarker
-from market_data.storage import write_table
+from market_data.storage import write_table_counts
+from market_data.yahoo_info import get_info, is_cached
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +53,11 @@ logger = logging.getLogger(__name__)
 # Configuration
 # ---------------------------------------------------------------------------
 
-DATA_DIR = Path(_cfg.get("paths.data_dir", "data"))
+DATA_DIR = _cfg.resolve_path("paths.data_dir", "data")
+# Rows held in memory between writes, so an interrupted run keeps most of its work.
+WRITE_EVERY = 200
+# If this many requests fail and none has worked, the source is down.
+_OUTAGE_STREAK = 25
 SLEEP_BETWEEN_CALLS: int = _cfg.get("sources.sleep_between_calls.analyst_estimates", 2)
 
 # Mapping: our column name → yfinance info key
@@ -69,12 +73,6 @@ ANALYST_FIELDS: dict[str, str] = {
 # ---------------------------------------------------------------------------
 # Fetch
 # ---------------------------------------------------------------------------
-
-@yf_retry
-def _fetch_ticker_info(symbol: str) -> dict:
-    """Fetch raw yfinance .info dict for *symbol*. Raises on network failure."""
-    return yf.Ticker(symbol).info
-
 
 def fetch_analyst_estimates(symbol: str, today: date | None = None) -> dict | None:
     """
@@ -102,7 +100,7 @@ def fetch_analyst_estimates(symbol: str, today: date | None = None) -> dict | No
     if today is None:
         today = date.today()
 
-    info = _fetch_ticker_info(symbol)
+    info = get_info(symbol)
 
     # Require at least a mean price target to consider the record valid
     if not info.get("targetMeanPrice"):
@@ -156,16 +154,30 @@ def run(
     logger.info("Tickers: %d", total)
 
     records: list[dict] = []
+    saved = 0
     skipped = 0
     failed = 0
 
+    def flush() -> None:
+        nonlocal saved
+        if not records:
+            return
+        added = write_table_counts(pd.DataFrame(records), "analyst_estimates", data_dir)
+        for record in records:
+            rows = added.get(record["symbol"], 0)
+            saved += rows
+            metrics.record_symbol_result(record["symbol"], success=True, rows_written=rows)
+        records.clear()
+
     for i, symbol in enumerate(symbols, 1):
+        asked = not is_cached(symbol)
         prefix = f"[{i:>4}/{total}] {symbol:<8}"
         try:
             record = fetch_analyst_estimates(symbol, today=today)
             if record is None:
                 logger.info("%s  no coverage", prefix)
                 skipped += 1
+                metrics.record_symbol_result(symbol, success=True)
             else:
                 mean = record.get("analyst_target_mean")
                 count = record.get("analyst_count")
@@ -176,17 +188,20 @@ def run(
                     count if count is not None else "n/a",
                 )
                 records.append(record)
-        except Exception:
+        except Exception as exc:
             logger.exception("%s  ERROR", prefix)
             failed += 1
+            metrics.record_symbol_result(symbol, success=False, reason=str(exc))
 
-        if i < total:
+            if failed == i == _OUTAGE_STREAK:
+                raise RuntimeError(f"the first {i} requests all failed") from exc
+
+        if len(records) >= WRITE_EVERY:
+            flush()
+        if asked and i < total:
             time.sleep(SLEEP_BETWEEN_CALLS)
 
-    saved = 0
-    if records:
-        df = pd.DataFrame(records)
-        saved = write_table(df, "analyst_estimates", data_dir)
+    flush()
 
     logger.info(
         "analyst-estimates done: saved=%d  skipped=%d  failed=%d", saved, skipped, failed
@@ -226,7 +241,7 @@ def main() -> None:
         import json
 
         from market_data.etf_config import ALL_ETFS
-        state_file = Path("state.json")
+        state_file = _cfg.resolve_path("paths.state_file", "state.json")
         if not state_file.exists():
             logger.warning("No state.json found and no --symbols provided. Nothing to do.")
             return

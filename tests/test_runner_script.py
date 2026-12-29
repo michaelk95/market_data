@@ -36,8 +36,10 @@ def test_nightly_command_parses_and_enables_analyst_estimates():
     with patch.object(sys, "argv", ["market-data-run", *_nightly_args()]), \
             patch.object(orchestrator, "run") as run, \
             patch("market_data.logging_config.setup_logging"):
+        run.return_value = []
         orchestrator.main()
     assert run.call_args.kwargs["run_analyst_estimates"] is True
+    assert run.call_args.kwargs["run_backfill"] is True
 
 
 def test_config_sets_analyst_estimates_sleep():

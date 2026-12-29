@@ -8,6 +8,7 @@ No network calls or pipeline steps are exercised here.
 import json
 from datetime import date
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -30,7 +31,7 @@ class TestLoadState:
         assert state["last_ticker_refresh"] is None
         assert state["last_fundamentals_run"] is None
         assert state["options_cycle"] == []
-        assert state["split_refetch_pending"] == {}
+        assert state["fetch_failures"] == {}
 
     def test_reads_onboarded_list(self, tmp_path, monkeypatch):
         state_file = tmp_path / "state.json"
@@ -282,11 +283,11 @@ def ohlcv_env(tmp_path, monkeypatch):
     )
     real_write = fetch.write_table_counts
 
-    def spy(df, table, data_dir):
+    def spy(df, table, data_dir, **kwargs):
         env["writes"].append(sorted(df["symbol"].unique()))
         if env.get("fail_write"):
             raise OSError("disk full")
-        return real_write(df, table, data_dir)
+        return real_write(df, table, data_dir, **kwargs)
 
     monkeypatch.setattr(fetch, "write_table_counts", spy)
 
@@ -347,213 +348,168 @@ class TestStepOnboard:
 
 
 class TestStepUpdate:
-    def test_per_symbol_counts_with_one_write_per_batch(self, ohlcv_env, tmp_path):
-        save_ticker_data("AAA", _bars("AAA", "2024-01-02", n=2), tmp_path)
+    @pytest.fixture(autouse=True)
+    def _clock(self, monkeypatch):
+        monkeypatch.setattr(orchestrator, "last_completed_session", lambda: date(2024, 1, 5))
+
+    def test_only_new_rows_with_one_write_per_batch(self, ohlcv_env, tmp_path):
+        for symbol in ("AAA", "BBB"):
+            save_ticker_data(symbol, _bars(symbol, "2024-01-02", n=2), tmp_path)
         ohlcv_env["writes"].clear()
-        ohlcv_env["frames"] = {
-            "AAA": _bars("AAA", "2024-01-02", n=4),  # 2 already stored
-            "BBB": _bars("BBB", "2024-01-02", n=1),
-        }
+        ohlcv_env["frames"] = {s: _bars(s, "2024-01-02", n=4) for s in ("AAA", "BBB")}
 
-        results = orchestrator.step_update(["AAA", "BBB"], date(2024, 1, 2), {})
-
-        assert results == {"AAA": 2, "BBB": 1}
+        assert orchestrator.step_update(["AAA", "BBB"], {}) == {"AAA": 2, "BBB": 2}
         assert ohlcv_env["writes"] == [["AAA", "BBB"]]
-        assert ohlcv_env["results"] == [("AAA", True, 2), ("BBB", True, 1)]
+        assert ohlcv_env["results"] == [("AAA", True, 2), ("BBB", True, 2)]
 
-    def test_failed_write_records_failures(self, ohlcv_env):
-        ohlcv_env["frames"] = {"AAA": _bars("AAA", "2024-01-02")}
+    def test_ticker_that_is_up_to_date_costs_no_request(self, ohlcv_env, tmp_path):
+        save_ticker_data("AAA", _bars("AAA", "2024-01-02", n=4), tmp_path)
+        ohlcv_env["frames"] = {"AAA": AssertionError("asked")}
+        assert orchestrator.step_update(["AAA"], {}) == {}
+
+    def test_failed_write_records_failures(self, ohlcv_env, tmp_path):
+        save_ticker_data("AAA", _bars("AAA", "2024-01-02", n=2), tmp_path)
+        ohlcv_env["frames"] = {"AAA": _bars("AAA", "2024-01-02", n=4)}
         ohlcv_env["fail_write"] = True
         state: dict = {}
-
-        results = orchestrator.step_update(["AAA"], date(2024, 1, 2), state)
-
-        assert results == {"AAA": 0}
+        assert orchestrator.step_update(["AAA"], state) == {"AAA": 0}
         assert "AAA" in state["fetch_failures"]
         assert ohlcv_env["results"] == [("AAA", False, 0)]
 
-
-# ---------------------------------------------------------------------------
-# Splits: step_update() queues them, step_split_refetch() re-downloads
-# ---------------------------------------------------------------------------
-
-# A 2:1 split on the 4th bar (2026-01-08): stored bars before it are on the
-# old basis, a fresh download has them halved.
-STORED_CLOSES = [100.0, 102.0, 104.0, 52.0, 53.0]
-FRESH_CLOSES = [50.0, 51.0, 52.0, 52.0, 53.0]
-
-
-def _closes(symbol: str, closes: list[float], start: str = "2026-01-05") -> pd.DataFrame:
-    frame = _bars(symbol, start, n=len(closes))
-    for col in ("open", "high", "low", "close"):
-        frame[col] = closes
-    return frame
-
-
-def _pending(symbol: str, added: str) -> dict:
-    return {symbol: {"split_date": "2026-01-08", "ratio": 2.0, "added": added}}
-
-
-class TestStepUpdateSplits:
-    def test_split_queues_symbol(self, ohlcv_env):
-        ohlcv_env["frames"] = {s: _bars(s, "2026-01-08", n=1) for s in ("AAA", "BBB")}
-        ohlcv_env["splits"] = {"AAA": [(date(2026, 1, 8), 2.0)]}
+    def test_outage_stops_early_and_blames_no_ticker(self, ohlcv_env, tmp_path):
+        names = [f"S{i:02}" for i in range(40)]
+        for symbol in names:
+            save_ticker_data(symbol, _bars(symbol, "2024-01-02", n=2), tmp_path)
+        ohlcv_env["frames"] = {s: ConnectionError("down") for s in names}
         state: dict = {}
+        with pytest.raises(RuntimeError, match="25 of 25"):
+            orchestrator.step_update(names, state)
+        assert state.get("fetch_failures", {}) == {}
 
-        orchestrator.step_update(["AAA", "BBB"], date(2026, 1, 8), state)
 
-        assert state["split_refetch_pending"] == {
-            "AAA": {"split_date": "2026-01-08", "ratio": 2.0, "added": str(date.today())},
-        }
-
-    def test_requeue_keeps_first_added_date(self, ohlcv_env):
-        ohlcv_env["frames"] = {"AAA": _bars("AAA", "2026-01-08", n=1)}
-        ohlcv_env["splits"] = {"AAA": [(date(2026, 1, 8), 2.0)]}
-        state: dict = {"split_refetch_pending": _pending("AAA", added="2026-01-08")}
-
-        orchestrator.step_update(["AAA"], date(2026, 1, 8), state)
-
-        assert state["split_refetch_pending"]["AAA"]["added"] == "2026-01-08"
-
-    def test_resolved_split_is_not_requeued(self, ohlcv_env):
-        # The update window overlaps the previous run by a day, so a split
-        # dated on the overlap comes back twice.
-        ohlcv_env["frames"] = {"AAA": _bars("AAA", "2026-01-08", n=1)}
-        ohlcv_env["splits"] = {"AAA": [(date(2026, 1, 8), 2.0)]}
-        state: dict = {"split_refetch_done": {"AAA": "2026-01-08"}}
-
-        orchestrator.step_update(["AAA"], date(2026, 1, 8), state)
-
-        assert state.get("split_refetch_pending", {}) == {}
-
-    def test_new_split_after_resolved_one_is_queued(self, ohlcv_env):
-        ohlcv_env["frames"] = {"AAA": _bars("AAA", "2026-01-08", n=1)}
-        ohlcv_env["splits"] = {"AAA": [(date(2026, 1, 8), 2.0)]}
-        state: dict = {"split_refetch_done": {"AAA": "2025-06-02"}}
-
-        orchestrator.step_update(["AAA"], date(2026, 1, 8), state)
-
-        assert "AAA" in state["split_refetch_pending"]
+# ---------------------------------------------------------------------------
+# run()
+# ---------------------------------------------------------------------------
 
 
 @pytest.fixture()
-def refetch_env(tmp_path, monkeypatch):
-    """Store AAA and BBB with an unadjusted split; fake the re-download."""
-    from market_data import splits
-
-    monkeypatch.setattr(orchestrator, "DATA_DIR", tmp_path)
+def pipeline(tmp_path, monkeypatch):
+    """The whole pipeline on a temp directory, with one ticker and no network."""
+    monkeypatch.setattr(orchestrator, "DATA_DIR", tmp_path / "data")
+    monkeypatch.setattr(orchestrator, "STATE_FILE", tmp_path / "state.json")
+    monkeypatch.setattr(orchestrator, "TICKERS_FILE", tmp_path / "tickers.csv")
     monkeypatch.setattr(orchestrator, "SLEEP_BETWEEN_CALLS", 0)
-    save_ticker_data("AAA", _closes("AAA", STORED_CLOSES), tmp_path)
-    save_ticker_data("BBB", _closes("BBB", STORED_CLOSES), tmp_path)
-    env: dict = {"frames": {}, "calls": []}
-
-    def fake_range(symbol, start, end=None):
-        env["calls"].append(symbol)
-        frame = env["frames"][symbol]
-        if isinstance(frame, Exception):
-            raise frame
-        return frame
-
-    monkeypatch.setattr(splits, "fetch_date_range", fake_range)
-    return env
+    monkeypatch.setattr(orchestrator.metrics, "METRICS_FILE", tmp_path / "metrics.json")
+    monkeypatch.setattr(orchestrator, "maybe_refresh_tickers", lambda *a: False)
+    (tmp_path / "tickers.csv").write_text("symbol\nAAA\n")
+    return tmp_path
 
 
-def _stored_closes(symbol: str, data_dir) -> list[float]:
-    df = read_table("ohlcv", data_dir, symbols=[symbol]).sort_values("period_start_date")
-    return df["close"].tolist()
+def _saved(root) -> dict:
+    return json.loads((root / "state.json").read_text())
 
 
-TODAY = str(date.today())
+def test_a_failing_step_does_not_lose_the_others(pipeline, monkeypatch):
+    """A missing FRED key used to end the run before state.json was written."""
+    monkeypatch.setattr(orchestrator, "fetch_history", lambda s, years: _bars(s, "2024-01-02"))
+    ran = []
+    monkeypatch.setattr(
+        orchestrator, "_run_macro", lambda: (_ for _ in ()).throw(RuntimeError("no key"))
+    )
+    monkeypatch.setattr(orchestrator, "step_analyst_estimates", lambda names: ran.append(names))
+    failed = orchestrator.run(
+        10, skip_update=False, run_merge=True, run_macro=True, run_analyst_estimates=True
+    )
+    assert failed == ["macro"]
+    assert ran == [{"AAA"}]
+    assert _saved(pipeline)["onboarded"] == ["AAA"]
+    assert (pipeline / "data" / "merged.parquet").exists()
 
 
-class TestStepSplitRefetch:
-    def test_replaces_history_and_clears_pending(self, refetch_env, tmp_path):
-        refetch_env["frames"] = {"AAA": _closes("AAA", FRESH_CLOSES)}
-        state = {"split_refetch_pending": _pending("AAA", TODAY)}
+def test_keys_of_other_commands_survive_a_run(pipeline):
+    """The nightly run used to wipe the backfill's progress."""
+    (pipeline / "state.json").write_text(json.dumps({"backfill_completed": ["OLD"], "x": 1}))
+    orchestrator.run(0, skip_update=True, run_merge=False)
+    assert _saved(pipeline)["backfill_completed"] == ["OLD"]
+    assert _saved(pipeline)["x"] == 1
 
-        assert orchestrator.step_split_refetch(state) == {"AAA"}
 
-        assert state["split_refetch_pending"] == {}
-        assert _stored_closes("AAA", tmp_path) == FRESH_CLOSES
-        assert state["split_refetch_done"] == {"AAA": "2026-01-08"}
-        assert _stored_closes("BBB", tmp_path) == STORED_CLOSES
+# ---------------------------------------------------------------------------
+# Months of nights against a made-up Yahoo
+# ---------------------------------------------------------------------------
 
-    def test_download_error_stays_pending(self, refetch_env, tmp_path):
-        refetch_env["frames"] = {"AAA": RuntimeError("timeout")}
-        state = {"split_refetch_pending": _pending("AAA", TODAY)}
 
-        assert orchestrator.step_split_refetch(state) == set()
+class FakeYahoo:
+    """Serves adjusted bars the way Yahoo does: all history restated after each event."""
 
-        assert "AAA" in state["split_refetch_pending"]
-        assert _stored_closes("AAA", tmp_path) == STORED_CLOSES
+    def __init__(self) -> None:
+        self.days = pd.bdate_range("2023-01-02", "2024-06-28").date
+        rng = np.random.default_rng(1)
+        n = len(self.days)
+        self.returns = {s: rng.normal(0, 0.02, n) for s in ("PAYER", "SPLIT", "PLAIN")}
+        self.events = {  # symbol: {day index: price factor on older bars}
+            "PAYER": {i: 0.99 for i in range(20, n, 60)},
+            "SPLIT": {300: 0.1},
+            "PLAIN": {},
+        }
+        self.today = 0
+        self.down: set[str] = set()
+        self.requests = 0
 
-    def test_write_error_stays_pending(self, refetch_env, monkeypatch):
-        from market_data import splits
+    def bars(self, symbol: str) -> pd.DataFrame:
+        last = self.today + 1
+        # Total return: what a holder earned, whatever the events.
+        close = 100 * np.exp(self.returns[symbol][: len(self.days)].cumsum())
+        later = [f for i, f in self.events[symbol].items() if i <= self.today]
+        close = close * np.prod(later) if later else close
+        # The newest bar is always the traded price, so scale to it.
+        frame = pd.DataFrame({
+            "date": self.days, "symbol": symbol, "open": close, "high": close, "low": close,
+            "close": close, "volume": 1e6,
+        })
+        return frame.iloc[:last]
 
-        refetch_env["frames"] = {"AAA": _closes("AAA", FRESH_CLOSES)}
-        state = {"split_refetch_pending": _pending("AAA", TODAY)}
+    def incremental(self, symbol, since):
+        self.requests += 1
+        if symbol in self.down:
+            raise ConnectionError("timeout")
+        bars = self.bars(symbol)
+        splits = [
+            (self.days[i], 1 / f) for i, f in self.events[symbol].items()
+            if f < 0.5 and i <= self.today
+        ]
+        return bars[bars["date"] >= since], [s for s in splits if s[0] >= since]
 
-        def boom(df, table, data_dir):
-            raise OSError("disk full")
+    def date_range(self, symbol, start, end=None):
+        return self.incremental(symbol, start)[0]
 
-        monkeypatch.setattr(splits, "replace_rows", boom)
-        assert orchestrator.step_split_refetch(state) == set()
-        assert "AAA" in state["split_refetch_pending"]
 
-    def test_gate_rejection_leaves_data_and_clears_pending(self, refetch_env, tmp_path, caplog):
-        refetch_env["frames"] = {"AAA": _closes("AAA", FRESH_CLOSES[:2])}
-        state = {"split_refetch_pending": _pending("AAA", TODAY)}
+def test_stored_returns_equal_true_returns_after_months_of_nights(pipeline, monkeypatch):
+    yahoo = FakeYahoo()
+    names = list(yahoo.returns)
+    (pipeline / "tickers.csv").write_text("symbol\n" + "\n".join(names) + "\n")
+    monkeypatch.setattr(orchestrator, "last_completed_session", lambda: yahoo.days[yahoo.today])
+    monkeypatch.setattr(orchestrator, "fetch_history", lambda s, years: yahoo.bars(s))
+    monkeypatch.setattr(orchestrator, "fetch_incremental_with_splits", yahoo.incremental)
+    monkeypatch.setattr(orchestrator, "fetch_date_range", yahoo.date_range)
 
-        assert orchestrator.step_split_refetch(state) == set()
+    rng = np.random.default_rng(2)
+    for today in range(250, len(yahoo.days)):
+        yahoo.today = today
+        if today > 250 and rng.random() < 0.4:
+            continue  # the PC was off
+        yahoo.down = {s for s in names if rng.random() < 0.2} if today > 250 else set()
+        orchestrator.run(10, skip_update=False, run_merge=False)
+    yahoo.down = set()
+    orchestrator.run(10, skip_update=False, run_merge=False)
 
-        assert state["split_refetch_pending"] == {}
-        assert _stored_closes("AAA", tmp_path) == STORED_CLOSES
-        assert "repair_split_adjustment" in caplog.text
+    for symbol in names:
+        stored = read_table("ohlcv", pipeline / "data", symbols=[symbol])
+        stored = stored.sort_values("period_start_date")
+        assert stored["period_start_date"].tolist() == list(yahoo.days), "no gap, no extra day"
+        got = np.log(stored["close"].to_numpy())
+        np.testing.assert_allclose(np.diff(got), yahoo.returns[symbol][1:], atol=1e-9)
 
-    def test_unadjusted_download_stays_pending(self, refetch_env, tmp_path):
-        # Yahoo has not adjusted the history yet: the download still jumps.
-        refetch_env["frames"] = {"AAA": _closes("AAA", STORED_CLOSES)}
-        state = {"split_refetch_pending": _pending("AAA", TODAY)}
-
-        assert orchestrator.step_split_refetch(state) == set()
-        assert "AAA" in state["split_refetch_pending"]
-
-    def test_already_consistent_is_cleared_without_write(self, refetch_env, tmp_path, monkeypatch):
-        from market_data import splits
-
-        save_ticker_data("CCC", _closes("CCC", FRESH_CLOSES), tmp_path)
-        refetch_env["frames"] = {"CCC": _closes("CCC", FRESH_CLOSES)}
-        state = {"split_refetch_pending": _pending("CCC", TODAY)}
-        monkeypatch.setattr(splits, "replace_rows", lambda *a: pytest.fail("no write expected"))
-
-        assert orchestrator.step_split_refetch(state) == set()
-        assert state["split_refetch_pending"] == {}
-
-    def test_expired_entry_is_dropped_without_download(self, refetch_env, caplog):
-        state = {"split_refetch_pending": _pending("AAA", added="2020-01-01")}
-
-        assert orchestrator.step_split_refetch(state) == set()
-
-        assert state["split_refetch_pending"] == {}
-        assert refetch_env["calls"] == []
-        assert "repair_split_adjustment" in caplog.text
-
-    def test_one_write_for_all_symbols(self, refetch_env, monkeypatch):
-        from market_data import splits
-
-        refetch_env["frames"] = {s: _closes(s, FRESH_CLOSES) for s in ("AAA", "BBB")}
-        state = {"split_refetch_pending": {**_pending("AAA", TODAY), **_pending("BBB", TODAY)}}
-        writes = []
-        real = splits.replace_rows
-
-        def spy(df, table, data_dir):
-            writes.append(sorted(df["symbol"].unique()))
-            return real(df, table, data_dir)
-
-        monkeypatch.setattr(splits, "replace_rows", spy)
-        assert orchestrator.step_split_refetch(state) == {"AAA", "BBB"}
-        assert writes == [["AAA", "BBB"]]
-
-    def test_nothing_pending_does_nothing(self, refetch_env):
-        assert orchestrator.step_split_refetch({}) == set()
-        assert refetch_env["calls"] == []
+    asked = yahoo.requests
+    orchestrator.run(10, skip_update=False, run_merge=False)
+    assert yahoo.requests == asked, "a second run the same night asks for nothing"

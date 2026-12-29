@@ -94,14 +94,18 @@ def write_table_counts(
     df: pd.DataFrame,
     table_name: str,
     data_dir: Path,
+    *,
+    replace: bool = False,
 ) -> dict[str, int]:
     """Merge *df* into the unified table like ``write_table``, counting per symbol.
 
     Lets a caller write many symbols in one call (each year partition is
     rewritten once) and still report net-new rows per symbol.  Symbols whose
-    rows were all already stored are absent from the result.
+    rows were all already stored are absent from the result.  With *replace*,
+    incoming rows win over stored ones, as in ``replace_rows``.
     """
-    added = [rows for rows in _write(df, table_name, data_dir) if not rows.empty]
+    keep = "last" if replace else "first"
+    added = [rows for rows in _write(df, table_name, data_dir, keep) if not rows.empty]
     if not added:
         return {}
     counts = pd.concat(added, ignore_index=True)["symbol"].value_counts()
@@ -170,12 +174,13 @@ def read_table(
         return _empty_df(table_name, columns)
 
     partition_cols = PARTITION_COLS[table_name]
+    filters = _pushdown(start_date, end_date, symbols, series_ids, TABLE_SCHEMAS[table_name].names)
 
     if not partition_cols:
         path = table_dir / "data.parquet"
         if not path.exists():
             return _empty_df(table_name, columns)
-        df = pd.read_parquet(path, columns=columns)
+        df = pd.read_parquet(path, columns=columns, filters=filters)
     else:
         files = _get_partition_files(table_dir, start_date, end_date)
         if not files:
@@ -191,18 +196,9 @@ def read_table(
                 )
             return _empty_df(table_name, columns)
         df = pd.concat(
-            [pd.read_parquet(f, columns=columns) for f in files],
+            [pd.read_parquet(f, columns=columns, filters=filters) for f in files],
             ignore_index=True,
         )
-
-    # --- in-memory row filters ---
-    df = _apply_filters(
-        df,
-        start_date=start_date,
-        end_date=end_date,
-        symbols=symbols,
-        series_ids=series_ids,
-    )
 
     return df.reset_index(drop=True)
 
@@ -430,29 +426,24 @@ def _get_partition_files(
     return files
 
 
-def _apply_filters(
-    df: pd.DataFrame,
-    *,
+def _pushdown(
     start_date: datetime.date | None,
     end_date: datetime.date | None,
     symbols: list[str] | None,
     series_ids: list[str] | None,
-) -> pd.DataFrame:
-    """Apply in-memory row filters to *df* and return the result."""
-    if df.empty:
-        return df
+    columns: list[str],
+) -> list[tuple] | None:
+    """Row filters for ``pd.read_parquet``, so unwanted rows never become pandas objects.
 
-    if start_date is not None and "period_start_date" in df.columns:
-        df = df[
-            pd.to_datetime(df["period_start_date"]).dt.date >= start_date
-        ]
-    if end_date is not None and "period_start_date" in df.columns:
-        df = df[
-            pd.to_datetime(df["period_start_date"]).dt.date <= end_date
-        ]
-    if symbols is not None and "symbol" in df.columns:
-        df = df[df["symbol"].isin(symbols)]
-    if series_ids is not None and "series_id" in df.columns:
-        df = df[df["series_id"].isin(series_ids)]
-
-    return df
+    An empty list matches nothing; pyarrow can't filter on one, hence ``[""]``.
+    """
+    filters: list[tuple] = []
+    if start_date is not None:
+        filters.append(("period_start_date", ">=", start_date))
+    if end_date is not None:
+        filters.append(("period_start_date", "<=", end_date))
+    if symbols is not None and "symbol" in columns:
+        filters.append(("symbol", "in", list(symbols) or [""]))
+    if series_ids is not None and "series_id" in columns:
+        filters.append(("series_id", "in", list(series_ids) or [""]))
+    return filters or None

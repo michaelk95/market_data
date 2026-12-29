@@ -17,9 +17,10 @@ from __future__ import annotations
 
 import logging
 import logging.handlers
-from pathlib import Path
 
-LOG_DIR = Path("logs")
+from market_data.config import cfg as _cfg
+
+LOG_DIR = _cfg.resolve_path("paths.logs_dir", "logs")
 LOG_FILE = LOG_DIR / "market_data.log"
 LOG_FORMAT = "%(asctime)s | %(levelname)s | %(module)s | %(message)s"
 MAX_BYTES = 10 * 1024 * 1024  # 10 MB
